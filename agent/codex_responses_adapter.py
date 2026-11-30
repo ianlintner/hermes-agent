@@ -717,8 +717,14 @@ def _chat_messages_to_responses_input(
     def emit(new_items: list[dict[str, Any]], msg: dict[str, Any]) -> None:
         items.extend(new_items)
         item_sources.extend([msg] * len(new_items))
+    from agent.per_turn_effort import extract_effort_update, supports_openai_mid_effort
     for msg in messages:
         if not isinstance(msg, dict):
+            continue
+        effort_update = extract_effort_update(msg)
+        if effort_update is not None:
+            if supports_openai_mid_effort(current_issuer_model, native_compaction=native_compaction_eligible):
+                emit([{"type": "configuration_update", "reasoning": {"effort": effort_update}}], msg)
             continue
         role = msg.get("role")
         if role == "tool":

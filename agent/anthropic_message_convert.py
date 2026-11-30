@@ -546,6 +546,10 @@ def _merge_consecutive_roles(result: list[dict[str, Any]]) -> list[dict[str, Any
         if not (fixed and fixed[-1]["role"] == m["role"]):
             fixed.append(m)
             continue
+        if m["role"] == "system" and "output_config" in m:
+            # Consecutive mid-conversation effort updates: keep only the latest level.
+            fixed[-1] = m
+            continue
         if m["role"] != "user":
             # Keep the orphan-strip flag visible to _manage_thinking_signatures.
             if m.get("_thinking_signature_invalidated"):
@@ -766,9 +770,15 @@ def convert_messages_to_anthropic(
     ``base_url``/``model`` drive thinking-signature policy — unknown third-party relays strip
     signatures (they cannot verify them); Kimi-family endpoints/models keep unsigned
     reasoning_content-derived blocks, which Kimi requires even when empty."""
+    from agent.per_turn_effort import extract_effort_update, supports_anthropic_mid_effort
     system = None
     result: list[dict[str, Any]] = []
     for m in messages:
+        effort_update = extract_effort_update(m)
+        if effort_update is not None:
+            if supports_anthropic_mid_effort(model):
+                result.append({"role": "system", "content": [], "output_config": {"effort": effort_update}})
+            continue
         role = m.get("role", "user")
         if role == "system":
             system = _convert_system_content(m.get("content", ""))

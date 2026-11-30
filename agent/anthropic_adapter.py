@@ -708,13 +708,33 @@ def build_anthropic_kwargs(
     if _forbids_sampling_params(model):
         for key in ("temperature", "top_p", "top_k"):
             kwargs.pop(key, None)
-    # Fast mode: native Anthropic only — third-party providers reject the unknown beta/param and
-    # Anthropic scopes it to the Claude API (not Bedrock/Vertex/Foundry). Per-request extra_headers
-    # OVERRIDE the client-level anthropic-beta header, so rebuild the full beta list.
+    # Fast mode and/or mid-conversation effort updates: native Anthropic only — third-party
+    # providers reject unknown betas/params. Per-request extra_headers OVERRIDE the client-level
+    # anthropic-beta header, so rebuild the full beta list once when either feature is active.
+    from agent.per_turn_effort import (
+        ANTHROPIC_MID_EFFORT_BETA,
+        is_anthropic_effort_wire_message,
+        supports_anthropic_mid_effort,
+    )
+    thinking_type = (kwargs.get("thinking") or {}).get("type", "adaptive")
+    thinking_disabled = isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False
+    has_mid_effort = any(is_anthropic_effort_wire_message(m) for m in anthropic_messages)
+    if has_mid_effort and (
+        thinking_disabled
+        or _is_third_party_anthropic_endpoint(base_url)
+        or not supports_anthropic_mid_effort(model, thinking_type=thinking_type)
+    ):
+        kwargs["messages"] = [m for m in anthropic_messages if not is_anthropic_effort_wire_message(m)]
+        has_mid_effort = False
+    extra_betas: list[str] = []
     if fast_mode and not _is_third_party_anthropic_endpoint(base_url) and _supports_fast_mode(model):
         kwargs.setdefault("extra_body", {})["speed"] = "fast"
+        extra_betas.append(_FAST_MODE_BETA)
+    if has_mid_effort:
+        extra_betas.append(ANTHROPIC_MID_EFFORT_BETA)
+    if extra_betas:
         betas = _common_betas_for_base_url(base_url, drop_context_1m_beta=drop_context_1m_beta)
-        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + [_FAST_MODE_BETA])
+        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + extra_betas)
     return kwargs
 
 
