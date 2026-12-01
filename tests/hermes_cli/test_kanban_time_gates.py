@@ -329,6 +329,44 @@ def test_set_dates_future_parks_and_clear_releases(conn):
     assert {"dates_updated", "not_before_wait", "released"} <= set(_events(conn, tid))
 
 
+def test_set_dates_preserves_review_phase_of_a_todo_card(conn):
+    """Set-dates must not demote a ``todo`` card waiting for review into ``ready``."""
+    control = kb.create_task(conn, title="control", assignee="a")
+    gated = kb.create_task(conn, title="gated", assignee="a")
+    for tid in (control, gated):
+        # ``descendant_invalidated`` leaves exactly this state behind.
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (tid,))
+        kb._append_event(
+            conn, tid, "status", {"status": "todo", "resume_status": "review"}
+        )
+    conn.commit()
+
+    assert kbt.set_task_dates(conn, gated, not_before=T0 + 2 * HOUR, now=T0)
+    assert kb.get_task(conn, gated).status == "scheduled"
+    parked = [e for e in kb.list_events(conn, gated) if e.kind == "not_before_wait"]
+    assert parked[-1].payload["resume_status"] == "review"
+
+    assert kb.recompute_ready(conn, now=T0) == 1  # control promotes, gated stays parked
+    assert kb.get_task(conn, control).status == "review"
+    assert kb.get_task(conn, gated).status == "scheduled"
+
+    assert kb.recompute_ready(conn, now=T0 + 3 * HOUR) == 1
+    assert kb.get_task(conn, gated).status == "review"
+    released = [e for e in kb.list_events(conn, gated) if e.kind == "released"]
+    assert released[-1].payload["resume_status"] == "review"
+
+
+def test_set_dates_clear_releases_todo_review_card(conn):
+    tid = kb.create_task(conn, title="gated", assignee="a")
+    conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (tid,))
+    kb._append_event(conn, tid, "status", {"status": "todo", "resume_status": "review"})
+    conn.commit()
+    assert kbt.set_task_dates(conn, tid, not_before=T0 + 2 * HOUR, now=T0)
+    assert kb.get_task(conn, tid).status == "scheduled"
+    assert kbt.set_task_dates(conn, tid, not_before=None, now=T0)
+    assert kb.get_task(conn, tid).status == "review"
+
+
 def test_set_dates_past_time_releases_gate_parked_card(conn):
     tid = kb.create_task(conn, title="x", assignee="a", not_before=parse_when("+2h"))
     assert kbt.set_task_dates(conn, tid, not_before=T0, now=T0 + 1)

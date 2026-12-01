@@ -51,12 +51,23 @@ def park_for_not_before(
     task_id: str,
     not_before: int,
     *,
-    resume_status: str = "ready",
+    resume_status: Optional[str] = None,
 ) -> bool:
-    """``todo``/``ready`` (unclaimed) -> ``scheduled`` until ``not_before``. Caller holds the txn."""
+    """``todo``/``ready`` (unclaimed) -> ``scheduled`` until ``not_before``. Caller holds the txn.
+
+    A ``todo`` card inherits its resume phase from its event history (e.g.
+    ``descendant_invalidated`` leaves ``todo`` + ``resume_status: review``);
+    a ``ready`` card resumes as ``ready``.
+    """
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         return False
+    if resume_status is None:
+        resume_status = (
+            _kb._resume_status_from_events(conn, task_id)
+            if row["status"] == "todo"
+            else "ready"
+        )
     cur = conn.execute(
         "UPDATE tasks SET status = 'scheduled' "
         "WHERE id = ? AND status IN ('todo', 'ready') AND claim_lock IS NULL",
