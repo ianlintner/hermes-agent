@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_workflow
+from hermes_cli.kanban_time import short_marker, task_time_fields
 
 _STATUS_ICONS = {c.key: c.icon for c in kanban_workflow.DEFAULT_WORKFLOW} | {kanban_workflow.ARCHIVED: "—"}
 
@@ -73,7 +74,8 @@ def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
+    gate = f"  {short_marker(t.not_before)}" if t.not_before and t.not_before > time.time() else ""
+    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}{gate}  {t.title}"
 
 
 def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -83,4 +85,5 @@ def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
 def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     d = _obj_dict(t, _TASK_DICT_FIELDS)
     d["skills"] = list(t.skills) if t.skills else []
+    d.update(task_time_fields(t))  # not_before / release_after (+ *_iso, local time)
     return d

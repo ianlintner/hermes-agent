@@ -2264,12 +2264,15 @@ def _tick_spawn_budget(
     return True, spawn_budget
 
 
-def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+def _lane_rows(conn: sqlite3.Connection, status: str, *, now: Optional[int] = None) -> list[sqlite3.Row]:
+    """Unclaimed rows of one lane in dispatch order; a card whose ``not_before`` is still in
+    the future is never a candidate (the claim CAS repeats the check)."""
+    now = int(time.time()) if now is None else int(now)
     return conn.execute(
         "SELECT id, assignee FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "AND (not_before IS NULL OR not_before <= ?) "
+        "ORDER BY priority DESC, created_at ASC", (now,),
     ).fetchall()
 
 

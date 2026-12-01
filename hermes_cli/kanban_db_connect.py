@@ -886,6 +886,9 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Time gates (epoch seconds; NULL = no gate), see kanban_db_time.
+    ("not_before", "not_before INTEGER"),
+    ("release_after", "release_after INTEGER"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

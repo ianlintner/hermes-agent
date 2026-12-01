@@ -205,6 +205,12 @@ _SPECS = [
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+        _arg("--not-before", metavar="WHEN",
+             help="Backlog until WHEN: never dispatched earlier (parked in scheduled). "
+                  "ISO-8601 (2026-12-01T02:00; date-only = local midnight) or +30m/+2h/+3d."),
+        _arg("--release-after", metavar="WHEN",
+             help="Hold merge/deploy of the output until WHEN (stored only; the merge sweep "
+                  "enforces it). Same syntax as --not-before."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -328,6 +334,15 @@ _SPECS = [
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _bulk_ids("schedule"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
+    _cmd("set-dates", [
+        _TASK_IDS,
+        _arg("--not-before", metavar="WHEN",
+             help="Backlog until WHEN (ISO-8601 or +30m/+2h/+3d); a ready/todo card parks in "
+                  "scheduled until then, a past time releases it"),
+        _arg("--clear-not-before", action="store_true", help="Remove the not-before gate"),
+        _arg("--release-after", metavar="WHEN", help="Hold merge/deploy until WHEN (same syntax)"),
+        _arg("--clear-release-after", action="store_true", help="Remove the release hold"),
+    ], help="Set or clear the not-before / release-after time gates on one or more tasks"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,

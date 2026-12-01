@@ -492,6 +492,15 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "open-ended cards where one shot rarely finishes the "
                 "work. Defaults to false (classic single-shot worker)."
         )),
+        "not_before": _prop("string", (
+            "Backlog until: do not dispatch before this time (the card waits in scheduled). "
+            "ISO-8601 (2026-12-01T02:00, naive = host local time, date-only = local midnight) "
+            "or relative (+30m, +2h, +3d). Omit for no gate."
+        )),
+        "release_after": _prop("string", (
+            "Hold release: work may run now, but merge/deploy of its output must wait until this "
+            "time. Same syntax as not_before. Stored for the merge sweep."
+        )),
         "completion_contract": _prop("string", (
             "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."

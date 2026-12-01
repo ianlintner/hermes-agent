@@ -638,6 +638,8 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    not_before: Optional[int] = None         # epoch; not dispatchable before it (NULL = no gate)
+    release_after: Optional[int] = None      # epoch; merge/deploy of the output waits (NULL = no hold)
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -664,7 +666,10 @@ _TASK_REQUIRED_COLUMNS = (
     "id", "title", "body", "assignee", "status", "priority", "created_by",
     "workspace_kind", "workspace_path", "claim_lock",
 )
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+_TASK_EPOCH_COLUMNS = (
+    "created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at",
+    "not_before", "release_after",
+)
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
@@ -874,7 +879,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Time gates (unix epoch seconds, UTC; NULL = no gate). ``not_before``: never dispatched
+    -- before it (a todo/ready card is parked in ``scheduled`` and released by the tick).
+    -- ``release_after``: work may run, but merge/deploy of its output waits; stored and
+    -- exposed only (``release_hold_active``), enforced by the external merge sweep.
+    not_before           INTEGER,
+    release_after        INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1168,11 +1179,14 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    not_before: Optional[int] = None, release_after: Optional[int] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
     Status: ``ready`` unless a parent is not ``done`` (``todo``); ``triage=True``
     forces ``triage``; ``initial_status="blocked"`` parks it for human ops.
+    ``not_before`` (epoch): a ``ready``/``todo`` card with a future value is parked in
+    ``scheduled`` until then; ``release_after`` (epoch) is stored for the merge sweep.
     ``idempotency_key``: an existing non-archived task with the key is returned
     instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
     SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
@@ -1184,6 +1198,7 @@ def create_task(
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
+    from hermes_cli import kanban_db_time as _kbt
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
@@ -1267,8 +1282,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        not_before, release_after
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1278,6 +1294,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        _opt_int(not_before), _opt_int(release_after),
                     ),
                 )
                 for pid in parents:
@@ -1300,6 +1317,8 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        **{k: int(v) for k, v in (("not_before", not_before), ("release_after", release_after))
+                           if v is not None},
                     },
                 )
                 if task_status == "blocked":
@@ -1320,6 +1339,8 @@ def create_task(
                             "dependency_wait",
                             {"reason": "parent_not_done", "parent": gating[0]},
                         )
+                if not_before is not None and int(not_before) > now:
+                    _kbt.park_for_not_before(conn, task_id, int(not_before))
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -2033,9 +2054,13 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
-    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
-    returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
+def recompute_ready(
+    conn: sqlite3.Connection, failure_limit: int | None = None, *, now: Optional[int] = None,
+) -> int:
+    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived, and release
+    ``scheduled`` cards whose ``not_before`` has passed (a promotion whose ``not_before`` is
+    still in the future parks in ``scheduled`` instead); returns the count. Opens its own
+    IMMEDIATE txn — call OUTSIDE any write txn. ``now`` (epoch) is injectable for tests.
 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
@@ -2045,12 +2070,15 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
     """
+    from hermes_cli import kanban_db_time as _kbt
+
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    promoted = 0
+    now = int(time.time()) if now is None else int(now)
     with write_txn(conn):
+        promoted = _kbt.release_due(conn, now)
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, status, consecutive_failures, max_retries, not_before "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
@@ -2078,6 +2106,15 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     )
                     if failures >= effective_limit:
                         continue
+                if row["not_before"] is not None and int(row["not_before"]) > now:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'scheduled' WHERE id = ? AND status = ?",
+                        (task_id, cur_status),
+                    )
+                    _append_event(conn, task_id, _kbt.NOT_BEFORE_WAIT,
+                                  {"not_before": int(row["not_before"]), "from_status": cur_status})
+                    continue
+                if cur_status == "blocked":
                     conn.execute(
                         "UPDATE tasks SET status = ? "
                         "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
@@ -2137,8 +2174,9 @@ def _claim_and_open_run(
          WHERE id = ?
            AND status = '{source_status}'
            AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
+           AND (not_before IS NULL OR not_before <= ?)
         """,
-        (lock, expires, now, task_id, expect_assignee, expect_assignee),
+        (lock, expires, now, task_id, expect_assignee, expect_assignee, now),
     )
     if cur.rowcount != 1:
         return None
@@ -3546,6 +3584,18 @@ def _reclaim_dangling_run(
             """,
             (note, now, int(stale["current_run_id"])),
         )
+
+
+def release_hold_active(task: Any, now: Optional[int] = None) -> bool:
+    """True while ``task.release_after`` is set and still in the future: its output must not be
+    merged/deployed yet. Importable by external merge sweeps; ``task`` is a ``Task`` or any
+    mapping/row with a ``release_after`` key (epoch seconds, NULL = no hold)."""
+    value = task.get("release_after") if isinstance(task, dict) else (
+        task["release_after"] if isinstance(task, sqlite3.Row) else getattr(task, "release_after", None)
+    )
+    if value is None:
+        return False
+    return int(value) > (int(time.time()) if now is None else int(now))
 
 
 def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str:

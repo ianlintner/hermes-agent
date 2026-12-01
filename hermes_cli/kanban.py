@@ -14,10 +14,12 @@ import shlex
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_time as kbt
+from hermes_cli.kanban_time import iso_local, parse_when
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
@@ -332,6 +334,40 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_when_flag(value: Optional[str]) -> Optional[int]:
+    """``--not-before`` / ``--release-after`` value -> epoch (None when the flag is absent)."""
+    return None if value is None else parse_when(value)
+
+
+def _cmd_set_dates(args: argparse.Namespace) -> int:
+    """``kanban set-dates <id...>``: set/clear the ``not_before`` / ``release_after`` gates."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _err("kanban set-dates is orchestrator-only; workers cannot move their own gates")
+    ids, rc = _require_ids(args)
+    if rc:
+        return rc
+    changes: dict[str, Any] = {}
+    try:
+        for col, flag in (("not_before", "not_before"), ("release_after", "release_after")):
+            raw = getattr(args, flag, None)
+            if raw is not None and getattr(args, f"clear_{flag}", False):
+                return _err(f"kanban set-dates: --{flag.replace('_', '-')} and "
+                            f"--clear-{flag.replace('_', '-')} are mutually exclusive", 2)
+            if raw is not None:
+                changes[col] = parse_when(raw)
+            elif getattr(args, f"clear_{flag}", False):
+                changes[col] = None
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
+    if not changes:
+        return _err("kanban set-dates: give --not-before/--release-after or a --clear-* flag", 2)
+    with kbc.connect_closing() as conn:
+        op = lambda tid: kbt.set_task_dates(conn, tid, **changes)  # noqa: E731
+        return _bulk_apply(ids, op, lambda tid: f"Updated dates on {tid}: " + ", ".join(
+            f"{k}={iso_local(v) or 'cleared'}" for k, v in changes.items()),
+            lambda tid: f"no such task: {tid}")
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
@@ -356,6 +392,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
         max_runtime = _parse_duration(getattr(args, "max_runtime", None))
     except ValueError as exc:
         return _err(f"kanban: --max-runtime: {exc}", 2)
+    try:
+        not_before = _parse_when_flag(getattr(args, "not_before", None))
+        release_after = _parse_when_flag(getattr(args, "release_after", None))
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
@@ -374,6 +415,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
+            not_before=not_before, release_after=release_after,
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
@@ -526,6 +568,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+    if task.not_before is not None:
+        field("not before", f"{iso_local(task.not_before)}"
+              + ("  (waiting)" if task.not_before > time.time() else "  (reached)"))
+    if task.release_after is not None:
+        field("release at", f"{iso_local(task.release_after)}"
+              + ("  (hold active)" if kb.release_hold_active(task) else "  (hold passed)"))
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -1348,7 +1396,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
-    "schedule": _cmd_schedule, "unblock": _cmd_unblock,
+    "schedule": _cmd_schedule, "unblock": _cmd_unblock, "set-dates": _cmd_set_dates,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,

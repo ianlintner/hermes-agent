@@ -971,6 +971,7 @@ hermes kanban comment <id> "<text>" [--author NAME]
 hermes kanban complete <id>... [--result "..."] [--force]
 hermes kanban block <id> "<reason>" [--ids <id>...]
 hermes kanban unblock <id>...
+hermes kanban set-dates <id>... [--not-before WHEN|--clear-not-before] [--release-after WHEN|--clear-release-after]
 hermes kanban archive <id>...
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
@@ -1023,14 +1024,31 @@ kanban:
   default_workdir: ~/work/active-project
 ```
 
-### Scheduled task starts (`scheduled_at`)
+### Time gates (`not_before`, `release_after`)
 
-Set `scheduled_at` on a task to delay dispatch until a specific time. The dispatcher skips ready tasks whose `scheduled_at` is in the future and picks them up on the first tick after that timestamp.
+Two optional per-card timestamps let you schedule work for quiet periods. Both are stored as UTC epoch seconds; `NULL` means no gate and existing behaviour is unchanged.
+
+| Field | CLI flag | Meaning |
+|-------|----------|---------|
+| `not_before` | `--not-before WHEN` | "Backlog until". The card is never claimed or spawned before this time. |
+| `release_after` | `--release-after WHEN` | "Hold release until". Work may run now, but merging/deploying its output must wait. The kernel only stores and exposes it; an external merge sweep enforces it. |
+
+`WHEN` is ISO-8601 (`2026-12-01T02:00`, `"2026-12-01 02:00-06:00"`, `2026-12-01` = local midnight) or relative (`+30m`, `+2h`, `+3d`). Naive times are read in the host's local timezone. A time in the past is valid and means "eligible now"; anything unparseable is rejected.
 
 ```bash
-hermes kanban create "nightly backup audit" \
-  --assignee ops --scheduled-at "2026-06-01T03:00:00Z"
+hermes kanban create "reindex search" --assignee ops \
+  --not-before 2026-12-01T02:00 --release-after 2026-12-01T06:00
+
+# change or remove gates on one or more existing cards
+hermes kanban set-dates t_ab12cd34 t_ef56ab78 --not-before +3d
+hermes kanban set-dates t_ab12cd34 --clear-not-before --clear-release-after
 ```
+
+**How `not_before` works.** Creating (or `set-dates` on) a `ready`/`todo` card with a future `not_before` parks it in `scheduled` and records a `not_before_wait` event. Each dispatcher tick (and `recompute_ready`) releases parked cards whose time has passed with a `released` event (`reason: not_before_reached`), landing in `ready`, or `todo` while parents are still open. Only cards parked by the time gate are auto-released: a card put in `scheduled` by `hermes kanban schedule` stays there until a human or agent unblocks it, whatever its `not_before`. The ready-claim query and the claim itself also refuse a card whose `not_before` is in the future, so a manual `unblock` cannot dispatch it early; use `set-dates --clear-not-before` to lift the gate.
+
+**How `release_after` works.** `hermes kanban show` and `list --json` report both fields as `not_before` / `release_after` (epoch) plus `not_before_iso` / `release_after_iso` (local ISO-8601); `list` marks a card with a future `not_before` as `⏳ MM-DD HH:MM`. The worker context states an active release hold so a worker leaves its output unmerged. Scripts check it with `hermes_cli.kanban_db.release_hold_active(task, now=None)`.
+
+The `kanban_create` tool accepts `not_before` and `release_after` strings in the same syntax; `kanban_show` returns them.
 
 ### Respawn guard
 

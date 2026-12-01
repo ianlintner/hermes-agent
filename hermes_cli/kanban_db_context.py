@@ -102,6 +102,16 @@ def _ctx_header(lines: list[str], task: Task) -> None:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
+    release_after = task.release_after
+    if release_after is not None:
+        from hermes_cli.kanban_time import iso_local
+
+        lines.append(
+            f"Release hold ACTIVE: do not merge, deploy or release this task's output "
+            f"before {iso_local(release_after)}; do the work and leave the output ready."
+            if int(release_after) > time.time() else
+            f"Release hold passed ({iso_local(release_after)}): merge/deploy is allowed."
+        )
     lines.append("")
     if task.body and task.body.strip():
         lines.append("## Body")
