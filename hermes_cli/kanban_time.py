@@ -21,7 +21,9 @@ WHEN_SYNTAX = (
 )
 
 
-def parse_when(value: Any, *, now: Optional[int] = None, tz: Optional[tzinfo] = None) -> int:
+def parse_when(
+    value: Any, *, now: Optional[int] = None, tz: Optional[tzinfo] = None
+) -> int:
     """``<when>`` -> unix epoch seconds. Naive ISO times are read in ``tz`` (default: the host's
     local zone); a past time is valid (it means "eligible now"). ValueError names the accepted
     syntax when ``value`` does not parse."""
@@ -31,14 +33,23 @@ def parse_when(value: Any, *, now: Optional[int] = None, tz: Optional[tzinfo] = 
     rel = _RELATIVE.match(text.lower())
     if rel:
         base = int(time.time()) if now is None else int(now)
-        return base + int(float(rel.group(1)) * _RELATIVE_SECONDS[rel.group(2)])
+        try:
+            return base + int(float(rel.group(1)) * _RELATIVE_SECONDS[rel.group(2)])
+        except OverflowError:
+            raise ValueError(
+                f"time out of range: {text!r}; expected {WHEN_SYNTAX}"
+            ) from None
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
-        raise ValueError(f"cannot parse time {text!r}; expected {WHEN_SYNTAX}") from None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz) if tz is not None else parsed.astimezone()
-    return int(parsed.timestamp())
+        if parsed.tzinfo is None:
+            parsed = (
+                parsed.replace(tzinfo=tz) if tz is not None else parsed.astimezone()
+            )
+        return int(parsed.timestamp())
+    except (ValueError, OverflowError):
+        raise ValueError(
+            f"cannot parse time {text!r}; expected {WHEN_SYNTAX}"
+        ) from None
 
 
 def iso_local(ts: Optional[int]) -> Optional[str]:
@@ -52,8 +63,10 @@ def task_time_fields(task: Any) -> dict[str, Any]:
     """The four JSON keys every surface exposes for a task's time gates."""
     nb, ra = getattr(task, "not_before", None), getattr(task, "release_after", None)
     return {
-        "not_before": nb, "not_before_iso": iso_local(nb),
-        "release_after": ra, "release_after_iso": iso_local(ra),
+        "not_before": nb,
+        "not_before_iso": iso_local(nb),
+        "release_after": ra,
+        "release_after_iso": iso_local(ra),
     }
 
 

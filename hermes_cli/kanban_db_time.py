@@ -24,44 +24,87 @@ NOT_BEFORE_WAIT = "not_before_wait"
 UNSET: Any = object()  # distinguishes "leave the column alone" from "clear it" (None)
 
 
-def _gate_parked(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when the newest parking event of ``task_id`` is the time gate's own."""
+def _gate_park_payload(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[dict[str, Any]]:
+    """Newest parking event's payload when the gate parked ``task_id``, else None.
+
+    A card parked by ``hermes kanban schedule`` (event ``scheduled``) is never
+    mistaken for a gate-parked one, whatever ``not_before`` says.
+    """
     row = conn.execute(
-        "SELECT kind FROM task_events WHERE task_id = ? AND kind IN ('scheduled', ?) "
-        "ORDER BY id DESC LIMIT 1", (task_id, NOT_BEFORE_WAIT),
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('scheduled', ?) "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, NOT_BEFORE_WAIT),
     ).fetchone()
-    return row is not None and row["kind"] == NOT_BEFORE_WAIT
+    if row is None or row["kind"] != NOT_BEFORE_WAIT:
+        return None
+    return _kb._json_dict(row["payload"])
 
 
-def park_for_not_before(conn: sqlite3.Connection, task_id: str, not_before: int) -> bool:
+def _gate_parked(conn: sqlite3.Connection, task_id: str) -> bool:
+    return _gate_park_payload(conn, task_id) is not None
+
+
+def park_for_not_before(
+    conn: sqlite3.Connection,
+    task_id: str,
+    not_before: int,
+    *,
+    resume_status: str = "ready",
+) -> bool:
     """``todo``/``ready`` (unclaimed) -> ``scheduled`` until ``not_before``. Caller holds the txn."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         return False
     cur = conn.execute(
         "UPDATE tasks SET status = 'scheduled' "
-        "WHERE id = ? AND status IN ('todo', 'ready') AND claim_lock IS NULL", (task_id,),
+        "WHERE id = ? AND status IN ('todo', 'ready') AND claim_lock IS NULL",
+        (task_id,),
     )
     if cur.rowcount != 1:
         return False
     _kb._append_event(
-        conn, task_id, NOT_BEFORE_WAIT, {"not_before": int(not_before), "from_status": row["status"]},
+        conn,
+        task_id,
+        NOT_BEFORE_WAIT,
+        {
+            "not_before": int(not_before),
+            "from_status": row["status"],
+            "resume_status": resume_status,
+        },
     )
     return True
 
 
-def _release(conn: sqlite3.Connection, task_id: str, not_before: Optional[int]) -> Optional[str]:
-    """``scheduled`` -> ready/todo (parent re-gated); the new status, None when the CAS lost."""
-    new_status = _kb._landing_status_after_parents(conn, task_id)
+def _release(
+    conn: sqlite3.Connection,
+    task_id: str,
+    not_before: Optional[int],
+    *,
+    resume_status: str = "ready",
+) -> Optional[str]:
+    """``scheduled`` -> ready/todo/review (parent re-gated); the new status, None when the CAS lost."""
+    landing_status = _kb._landing_status_after_parents(conn, task_id)
+    new_status = (
+        "review"
+        if landing_status == "ready" and resume_status == "review"
+        else landing_status
+    )
     cur = conn.execute(
-        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'scheduled'", (new_status, task_id),
+        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'scheduled'",
+        (new_status, task_id),
     )
     if cur.rowcount != 1:
         return None
-    _kb._append_event(
-        conn, task_id, "released",
-        {"reason": "not_before_reached", "not_before": not_before, "status": new_status},
-    )
+    payload = {
+        "reason": "not_before_reached",
+        "not_before": not_before,
+        "status": new_status,
+    }
+    if resume_status != "ready":
+        payload["resume_status"] = resume_status
+    _kb._append_event(conn, task_id, "released", payload)
     return new_status
 
 
@@ -71,16 +114,33 @@ def release_due(conn: sqlite3.Connection, now: Optional[int] = None) -> int:
     now = int(time.time()) if now is None else int(now)
     rows = conn.execute(
         "SELECT id, not_before FROM tasks WHERE status = 'scheduled' AND claim_lock IS NULL "
-        "AND (not_before IS NULL OR not_before <= ?)", (now,),
+        "AND (not_before IS NULL OR not_before <= ?)",
+        (now,),
     ).fetchall()
-    return sum(
-        1 for row in rows
-        if _gate_parked(conn, row["id"]) and _release(conn, row["id"], row["not_before"]) is not None
-    )
+    released = 0
+    for row in rows:
+        payload = _gate_park_payload(conn, row["id"])
+        if payload is None:
+            continue
+        if (
+            _release(
+                conn,
+                row["id"],
+                row["not_before"],
+                resume_status=payload.get("resume_status", "ready"),
+            )
+            is not None
+        ):
+            released += 1
+    return released
 
 
 def set_task_dates(
-    conn: sqlite3.Connection, task_id: str, *, not_before: Any = UNSET, release_after: Any = UNSET,
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    not_before: Any = UNSET,
+    release_after: Any = UNSET,
     now: Optional[int] = None,
 ) -> bool:
     """Set (epoch int) or clear (``None``) the time gates; ``UNSET`` leaves one alone.
@@ -94,17 +154,29 @@ def set_task_dates(
         if val is not UNSET
     }
     with _kb.write_txn(conn):
-        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+        if (
+            conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            is None
+        ):
             return False
         if not changes:
             return True
         sets = ", ".join(f"{col} = ?" for col in changes)
-        conn.execute(f"UPDATE tasks SET {sets} WHERE id = ?", (*changes.values(), task_id))
+        conn.execute(
+            f"UPDATE tasks SET {sets} WHERE id = ?", (*changes.values(), task_id)
+        )
         _kb._append_event(conn, task_id, "dates_updated", dict(changes))
         if "not_before" in changes:
             nb = changes["not_before"]
             if nb is not None and nb > now:
                 park_for_not_before(conn, task_id, nb)
-            elif _kb._task_status(conn, task_id) == "scheduled" and _gate_parked(conn, task_id):
-                _release(conn, task_id, nb)
+            elif _kb._task_status(conn, task_id) == "scheduled":
+                payload = _gate_park_payload(conn, task_id)
+                if payload is not None:
+                    _release(
+                        conn,
+                        task_id,
+                        nb,
+                        resume_status=payload.get("resume_status", "ready"),
+                    )
         return True

@@ -2111,8 +2111,10 @@ def recompute_ready(
                         "UPDATE tasks SET status = 'scheduled' WHERE id = ? AND status = ?",
                         (task_id, cur_status),
                     )
-                    _append_event(conn, task_id, _kbt.NOT_BEFORE_WAIT,
-                                  {"not_before": int(row["not_before"]), "from_status": cur_status})
+                    _append_event(conn, task_id, _kbt.NOT_BEFORE_WAIT, {
+                        "not_before": int(row["not_before"]), "from_status": cur_status,
+                        "resume_status": resume_status,
+                    })
                     continue
                 if cur_status == "blocked":
                     conn.execute(
