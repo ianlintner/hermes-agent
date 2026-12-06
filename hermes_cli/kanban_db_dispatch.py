@@ -1019,12 +1019,19 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    restart_interrupted: bool = False
+    """The owner settled this attempt ``interrupted`` on its own restart: the worker
+    did not fail, so no failure budget may be spent on it. The outcome is unknown,
+    never a completed success — the attempt is requeued, not replayed in place."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        # doesn't show a phantom crash for a quota wall. A turn interrupted by an
+        # owner restart is a reclaim, not a worker crash.
+        if self.rate_limited:
+            return "rate_limited"
+        return "reclaimed" if self.restart_interrupted else "crashed"
 
 
 def _classify_dead_worker(
@@ -1225,7 +1232,20 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
-        if dead.protocol_violation:
+        if dead.restart_interrupted:
+            # Owner restart (``interrupted``) is an infrastructure reclaim, not a
+            # worker failure. The attempt is requeued without spending the retry
+            # budget; the owner ledger already fenced the turn against replay.
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="reclaimed",
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={"pid": pid, "claimer": claimer, "restart_interrupted": True},
+                infrastructure=True,
+            )
+        elif dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
             if trow is None:
@@ -1364,10 +1384,12 @@ def _record_task_failure(
     unconditionally (caller applied its own bounded-retry policy).
 
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) — nothing about the card ran, so the run and event are recorded
-    with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
-    the breaker never trips; the card stays retryable and
-    :func:`check_respawn_guard` spaces the retries.
+    #114720), or an owner restart interrupted an admitted attempt before its
+    execution outcome was recorded — nothing about the card failed, so the run
+    and event are recorded with ``infrastructure: true`` but
+    ``consecutive_failures`` is left alone and the breaker never trips; the card
+    stays retryable and :func:`check_respawn_guard` spaces the retries. The
+    owner's admission receipt remains terminal: no execution is replayed.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT

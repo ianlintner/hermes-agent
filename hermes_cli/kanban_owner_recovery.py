@@ -228,6 +228,18 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     if not note:
         return
     dead.event_payload["attempt_note"] = note
+    if not lost:
+        receipt = _owner_receipt(conn, task_id)
+        admission = _admission_row(receipt) if receipt is not None else None
+        # Only the owner's boot recovery writes terminal/interrupted for an
+        # unattended kanban attempt (a clean gateway restart). A worker_lost
+        # record or a recorded worker_result is a different fault/known
+        # execution outcome: keep those as real crashes, never downgrade them.
+        if (admission is not None and admission[0] == 'terminal'
+                and admission[1] == 'interrupted'
+                and not _latest_run_event(conn, task_id, 'worker_result')):
+            dead.restart_interrupted = True
+            dead.event_payload["restart_interrupted"] = True
     if lost:
         dead.event_payload["worker_lost"] = lost
         if dead.protocol_violation:
