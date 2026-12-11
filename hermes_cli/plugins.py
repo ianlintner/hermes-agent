@@ -300,6 +300,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._saw_home = os.path.isdir(self.home_path)
         self._discovery_lock = threading.RLock()
         self._discovered: bool = False
+        # True once a sweep has finished (``_discovered`` flips when one STARTS, as a re-entry guard);
+        # cleared when the next sweep starts. See ``discovery_settled``.
+        self._sweep_settled: bool = False
         # The plugin tree the last sweep ran against (``plugin_tree_signature`` under ``owner_home``); None
         # before the first.
         self.tree_signature: Optional[tuple] = None
@@ -480,6 +483,12 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         with _plugin_home_scope(self.owner_home):
             return self.tree_signature != plugin_tree_signature()
 
+    @property
+    def discovery_settled(self) -> bool:
+        """Whether this home's last sweep finished and none has started since: the registry is as
+        complete as discovery makes it. Read without the discovery lock."""
+        return self._sweep_settled and self._discovered
+
     def discover_and_load(self, force: bool = False) -> None:
         """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
         changes / new bundled backends become visible in long-lived sessions."""
@@ -489,14 +498,20 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # Safe workers never discover; a config-only read of a profile this process must not
             # load plugins for is suppressed too.
             return
-        if self._discovered and not force and in_plugin_load_worker():
+        if not force and (self.discovery_settled or (self._discovered and in_plugin_load_worker())):
+            # Settled: nothing to wait for, so take no lock. The discovery lock is also held outside
+            # sweeps (a memory provider's ``collect()`` runs its register(), which can start a plugin
+            # host that follows the YAML env bridge under YAML_ENV_LOCK), and callers such as
+            # ``load_gateway_config`` already hold YAML_ENV_LOCK: waiting here deadlocked them.
             # A plugin whose register() re-enters discovery (importing model_tools does) runs on a
             # deadline worker that cannot re-acquire the sweep's RLock; the flag is already set for the
-            # whole sweep, so return where the locked re-entry used to. Every other caller still waits.
+            # whole sweep, so return where the locked re-entry used to. Every other caller waits for
+            # an unsettled sweep.
             return
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             if self._discovered and not force:
                 return
+            self._sweep_settled = False
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
             # ``on_plugins_reloaded`` reports previously-loaded plugins whose module was replaced or unloaded
@@ -508,7 +523,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 self.unload()  # the ledger owns teardown of process-global registries
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
-                self._discovered = True
+                self._discovered = self._sweep_settled = True
                 return
             # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
             # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
@@ -538,6 +553,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             except BaseException:
                 self._discovered = False
                 raise
+            self._sweep_settled = True
             loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [
                 k for k, old_mod in loaded_before.items()
@@ -1007,6 +1023,23 @@ def discover_plugins(force: bool = False) -> None:
         return
     _join_background_discovery()
     get_plugin_manager().discover_and_load(force=force)
+
+
+def discover_plugins_nowait() -> bool:
+    """:func:`discover_plugins` for a caller that must never wait on another thread (an event loop,
+    once per inbound message): True when this home's discovery has settled. Discovers here only when
+    no other thread holds the discovery lock (a sweep in flight, or a provider registering); otherwise
+    returns False at once and the caller reads the registry as it stands."""
+    manager = get_plugin_manager()
+    if manager.discovery_settled:
+        return True
+    if not manager._discovery_lock.acquire(blocking=False):
+        return False
+    try:
+        manager.discover_and_load()
+    finally:
+        manager._discovery_lock.release()
+    return manager.discovery_settled
 
 
 _background_discovery_thread: Optional[threading.Thread] = None

@@ -71,13 +71,17 @@ def _group_chat_env(platform, entry=None) -> str:
 
 
 def _registry_entry(platform):
-    """Platform-registry entry for a (plugin) platform, or None. Discovers first (idempotent): the
-    allowlist env names live only on the entry, so an undiscovered process must not read "no list"."""
+    """Platform-registry entry for a (plugin) platform, or None. Discovers first when this home never
+    did: the allowlist env names live only on the entry, so an undiscovered process must not read
+    "no list". Never waits on another thread's hold of the discovery lock: this runs on the gateway
+    event loop for every inbound message, and a wait there froze the loop until the liveness watchdog
+    exited the gateway (code 75). Mid-sweep it reads the registry as it stands; a missing entry falls
+    back to the bundled declaration (``authz_field``) and grants nothing (``trusted_inbound``)."""
     if platform is None:
         return None
     with contextlib.suppress(Exception):
-        from hermes_cli.plugins import discover_plugins
-        discover_plugins()
+        from hermes_cli.plugins import discover_plugins_nowait
+        discover_plugins_nowait()
     with contextlib.suppress(Exception):
         from gateway.platform_registry import platform_registry
 
@@ -828,11 +832,9 @@ class GatewayAuthorizationMixin:
         # is what a secondary profile has: its config is never bridged into the process env. No entry
         # (plugin not loaded) = no bypass: fails closed.
         if getattr(source, "is_bot", False):
-            # Idempotent: the env name lives on the plugin's entry, so a runner that never ran the
-            # config passes (which discover) must still see it rather than silently deny.
-            with contextlib.suppress(Exception):
-                from hermes_cli.plugins import discover_plugins
-                discover_plugins()
+            # The env name lives on the plugin's entry, so a runner that never ran the config passes
+            # (which discover) must still see it rather than silently deny; ``_registry_entry``
+            # discovers then, without waiting on another thread.
             allow_bots_var = authz_field(source.platform.value, "allow_bots_env", _registry_entry(source.platform)) or ""
             if allow_bots_var:
                 extra = {}
