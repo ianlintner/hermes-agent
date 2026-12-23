@@ -25,7 +25,7 @@ import pytest
 
 from tests.waiting import async_wait_until
 from gateway.config import PlatformConfig, Platform
-from gateway.platforms import base
+from gateway import run_plugin_rewire
 from gateway.run_plugin_rewire import GatewayPluginRewireMixin, reload_plugins_verb
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest, discover_plugins, get_plugin_manager
 from plugins.platforms.telegram.adapter import TelegramAdapter
@@ -279,13 +279,13 @@ def test_discovery_between_snapshot_and_wire_does_not_skip_fresh_factory():
     discover_plugins(force=True)
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))
     app = _PtbApp()
-    wire = base.wire_platform_handlers
+    wire = run_plugin_rewire.wire_platform_handlers
 
     def reload_before_wire(*args):
         discover_plugins(force=True)
         wire(*args)
 
-    with patch.object(base, "wire_platform_handlers", reload_before_wire):
+    with patch.object(run_plugin_rewire, "wire_platform_handlers", reload_before_wire):
         adapter._wire_plugin_handlers(app)
     fresh = sys.modules["hermes_plugins.capture_demo"]
     adapter.rewire_plugin_handlers()
