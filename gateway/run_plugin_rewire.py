@@ -26,6 +26,8 @@ from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+_REWIRE_RETRY_SECONDS = 0.5
+
 
 class GatewayPluginRewireMixin:
     """Subscribe once per plugin manager; re-wire that profile's adapters on every loaded/reloaded event."""
@@ -274,6 +276,33 @@ def snapshot_platform_factories(manager: Any, platform: str) -> Optional[list[tu
     finally:
         if lock is not None:
             lock.release()
+
+
+def wire_adapter_plugin_handlers(adapter: Any, native: Any) -> None:
+    """Wire the current plugin factories onto *native*. On an event loop while another thread holds the
+    discovery lock, try again shortly instead of waiting for it."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+        manager = get_plugin_manager()
+        factories = snapshot_platform_factories(
+            manager, getattr(adapter.platform, "value", str(adapter.platform)))
+    except Exception as e:  # health: allow BLE001 -- plugin handlers are optional; a failure must not stop connect()
+        logger.warning("[%s] Could not load plugin handler factories: %s", adapter.name, e)
+        return
+    if adapter._plugin_handler_native is not native or adapter._plugin_handlers_wired is None:
+        adapter._plugin_handler_native, adapter._plugin_handlers_wired = native, {}
+    if factories is None:
+        if adapter._plugin_rewire_retry is None:
+            adapter._plugin_rewire_retry = asyncio.get_running_loop().call_later(
+                _REWIRE_RETRY_SECONDS, _retry_adapter_rewire, adapter, native)
+        return
+    wire_platform_handlers(adapter, native, factories)
+
+
+def _retry_adapter_rewire(adapter: Any, native: Any) -> None:
+    adapter._plugin_rewire_retry = None
+    if adapter._plugin_handler_native is native:  # a rebuilt client wires itself
+        adapter.rewire_plugin_handlers()
 
 
 def wire_platform_handlers(adapter: Any, native: Any, factories: list[tuple]) -> None:

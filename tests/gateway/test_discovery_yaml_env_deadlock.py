@@ -17,9 +17,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway import bridged_env
 from gateway.config import Platform
 from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.session import SessionSource
+from tests.waiting import async_wait_until
 
 _JOIN_SECONDS = 10.0
 _PLATFORM = "deadlockchat"
@@ -196,11 +198,19 @@ def test_a_config_load_retains_a_deferred_platform_that_is_already_loading(manag
 
     platform_registry.register_deferred(_PLATFORM, loader, scope=manager.scope_key)
     results: list = []
+    load_waiting = threading.Event()
+    real_run = getattr(bridged_env, "_run_queued", None)
+
+    def run_queued(*args) -> None:  # the load has rolled back and is about to wait, unlocked
+        load_waiting.set()
+        real_run(*args)
+
+    monkeypatch.setattr(bridged_env, "_run_queued", run_queued, raising=False)
 
     def holder() -> None:
         with manager._discovery_lock:
             holding.set()
-            threading.Event().wait(0.5)  # the load reaches its wait meanwhile
+            load_waiting.wait(_JOIN_SECONDS / 4)
             _write_bridge()
 
     materialize = _run(lambda: platform_registry.get(_PLATFORM))
@@ -400,9 +410,10 @@ def test_a_bundled_platform_is_still_judged_while_discovery_is_held(manager, mon
 
 
 def test_adapter_rewire_on_the_loop_retries_instead_of_waiting(manager, monkeypatch):
+    from gateway import run_plugin_rewire
     from gateway.platforms import base
 
-    monkeypatch.setattr(base, "_PLUGIN_REWIRE_RETRY_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(run_plugin_rewire, "_REWIRE_RETRY_SECONDS", 0.01, raising=False)
     wired: list = []
 
     def factory(native, adapter) -> None:
@@ -411,18 +422,16 @@ def test_adapter_rewire_on_the_loop_retries_instead_of_waiting(manager, monkeypa
     manager.get_platform_handler_factories = lambda _platform: [(factory, "some-plugin")]
     adapter = SimpleNamespace(platform=Platform.TELEGRAM, name="telegram", _plugin_handlers_wired=None,
                               _plugin_handler_native=None, _plugin_rewire_retry=None)
-    for method in ("_wire_plugin_handlers", "_retry_plugin_rewire", "rewire_plugin_handlers"):
-        if hasattr(base.BasePlatformAdapter, method):
-            setattr(adapter, method, getattr(base.BasePlatformAdapter, method).__get__(adapter))
+    for method in ("_wire_plugin_handlers", "rewire_plugin_handlers"):
+        setattr(adapter, method, getattr(base.BasePlatformAdapter, method).__get__(adapter))
     native = SimpleNamespace()
     release = _held_discovery_lock(manager)
 
     async def main() -> None:
         adapter._wire_plugin_handlers(native)
-        await asyncio.sleep(0.05)
-        assert wired == []
+        assert wired == [] and adapter._plugin_rewire_retry is not None
         release()
-        await asyncio.sleep(0.05)
+        await async_wait_until(lambda: wired)
 
     assert _join(_run(lambda: asyncio.run(main()))) == [True]
     assert wired == [native]

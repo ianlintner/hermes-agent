@@ -96,7 +96,7 @@ def _run_queued(queued: dict, failed: dict) -> None:
     for key, work in queued.items():
         try:
             work()
-        except Exception as exc:  # the replay raises it where the load would have met it
+        except Exception as exc:  # health: allow BLE001 -- the replay re-raises it where the load meets it
             failed[key] = exc
 
 

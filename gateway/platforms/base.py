@@ -24,7 +24,7 @@ from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_err
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
-from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
+from gateway.run_plugin_rewire import wire_adapter_plugin_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
 from utils import normalize_proxy_url, unlink_files_older_than
@@ -34,8 +34,6 @@ from agent.retry_utils import jittered_backoff
 from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy as _should_bypass_proxy
 
 logger = logging.getLogger(__name__)
-
-_PLUGIN_REWIRE_RETRY_SECONDS = 0.5
 
 
 # Audio exts for native audio delivery; Telegram's narrower sets stay separate (.m2a is audio to
@@ -2119,26 +2117,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         with ``(native, adapter)`` at ``connect()`` and on :meth:`rewire_plugin_handlers`.
         Keyed by ``(plugin, qualname)`` plus owning module so repeated re-wires stay idempotent
         while a re-imported directory plugin retires prior native handlers and re-wires (#166360)."""
-        try:
-            from hermes_cli.plugins import get_plugin_manager
-            manager = get_plugin_manager()
-            factories = snapshot_platform_factories(manager, getattr(self.platform, "value", str(self.platform)))
-        except Exception as e:  # pragma: no cover - defensive
-            logger.warning("[%s] Could not load plugin handler factories: %s", self.name, e)
-            return
-        if self._plugin_handler_native is not native or self._plugin_handlers_wired is None:
-            self._plugin_handler_native, self._plugin_handlers_wired = native, {}
-        if factories is None:
-            if self._plugin_rewire_retry is None:
-                self._plugin_rewire_retry = asyncio.get_running_loop().call_later(
-                    _PLUGIN_REWIRE_RETRY_SECONDS, self._retry_plugin_rewire, native)
-            return
-        wire_platform_handlers(self, native, factories)
-
-    def _retry_plugin_rewire(self, native: Any) -> None:
-        self._plugin_rewire_retry = None
-        if self._plugin_handler_native is native:  # a rebuilt client wires itself
-            self.rewire_plugin_handlers()
+        wire_adapter_plugin_handlers(self, native)
 
     def rewire_plugin_handlers(self) -> None:
         """Register handlers of plugins loaded AFTER ``connect()`` wired the first batch (#87770);
