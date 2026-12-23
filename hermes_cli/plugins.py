@@ -520,10 +520,6 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
                 # auth plugin's provider does not stay live process-wide until restart. See #91701.
                 self._evict_stale_persistent_registrations()
-                # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-                # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-                # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
-                self._refresh_secret_sources_after_discovery()
                 if force:
                     # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
                     # config-owned; unload() wiped them and cannot restore them.
@@ -545,6 +541,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             ]
             loaded_before_keys = frozenset(loaded_before)
             del loaded_before, loaded_after
+        # Outside _discovery_lock: refresh_installed_secret_scope() acquires YAML_ENV_LOCK while
+        # load_gateway_config() holds YAML_ENV_LOCK when calling discover_plugins() (AB-BA deadlock).
+        # Keep _plugin_home_scope so get_hermes_home() still resolves to this manager's owner_home.
+        with _plugin_home_scope(self.owner_home):
+            self._refresh_secret_sources_after_discovery()
         # Outside the lock: a listener (the gateway's re-wire) may read the registry from another thread.
         self._notify_plugin_loaded(loaded_before_keys)
         if reloaded_keys:
