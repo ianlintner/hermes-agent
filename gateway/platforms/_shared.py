@@ -6,6 +6,7 @@ import it at module top level without cycles.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import hmac
@@ -23,7 +24,7 @@ from typing import Any, Callable, Iterable, Optional
 from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
 from agent.secret_scope import get_secret as _scoped_get_secret
 from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest, bridged_text, check_bridged_env
-from gateway.bridged_env import YAML_ENV_LOCK as _YAML_ENV_LOCK
+from gateway.bridged_env import holding_yaml_env_lock
 
 logger = logging.getLogger(__name__)
 
@@ -302,7 +303,7 @@ def cancel_yaml_env_refresh() -> None:
 def abort_yaml_env_refresh() -> None:
     """Undo this load's bridged writes now: its caller caught a failure and continues on a fallback
     config, so neither the writes nor a retraction of missing settings may be published."""
-    with _YAML_ENV_LOCK:
+    with holding_yaml_env_lock():
         load = getattr(_YAML_ENV_LOAD, "current", None)
         if load is not None:
             load.restore()
@@ -321,7 +322,7 @@ def yaml_env_transaction():
     if bridge_env_skipped():
         yield
         return
-    with _YAML_ENV_LOCK:
+    with holding_yaml_env_lock():
         if getattr(_YAML_ENV_LOAD, "current", None) is not None:
             yield  # A nested load participates in the outer load, never clears its partial writes.
             return
@@ -348,7 +349,7 @@ def yaml_env_refresh():
     if bridge_env_skipped():
         yield
         return
-    with yaml_env_transaction(), _YAML_ENV_LOCK:
+    with yaml_env_transaction(), holding_yaml_env_lock():
         load = _YAML_ENV_LOAD.current
         if load.in_layer or load.committed:
             yield  # a nested or later layer: only the transaction's first layer decides retraction
@@ -364,7 +365,7 @@ def yaml_env_refresh():
 def record_yaml_env_prior(name: str, undo: Callable[[], None]) -> None:
     """Record *name* before a bridge writes it outside :func:`yaml_env_setter` (the allow-all grant),
     so a load that raises restores it and runs *undo* to roll back that writer's ownership flag."""
-    with _YAML_ENV_LOCK:
+    with holding_yaml_env_lock():
         load = getattr(_YAML_ENV_LOAD, "current", None)
         if load is not None and name not in load.prior:
             load.prior[name] = (os.getenv(name), os.getenv(bridged_env_marker(name)))
@@ -390,7 +391,7 @@ def yaml_env_setter(*, fallback: bool = False) -> Callable[[str, Any], None]:
         check_bridged_env(name, value)
         if value is None or skip:
             return
-        with _YAML_ENV_LOCK:
+        with holding_yaml_env_lock():
             load = getattr(_YAML_ENV_LOAD, "current", None)
             if load is not None:
                 if fallback and name in load.seen:
@@ -426,7 +427,7 @@ def replace_bridged_env(name: str, value: str) -> None:
     """Rewrite ``os.environ[name]`` (an adapter canonicalizing a list it reads, e.g. Discord usernames
     resolved to IDs) without turning a bridge-owned value into one that looks operator-set: the marker
     follows the new value, so the next YAML load still refreshes or retracts it."""
-    with _YAML_ENV_LOCK:
+    with holding_yaml_env_lock():
         marker = bridged_env_marker(name)
         owned = _is_bridge_leftover(name, os.getenv(marker))
         os.environ[name] = value
@@ -510,26 +511,44 @@ def refresh_live_gate_extra(adapter: Any, keys: Iterable[str], on_reload: Option
     home = baseline[0]
     version = gate_config_version(home)
     if version == adapter._live_gate_version:
+        adapter._live_gate_pending = False
         return False
-    with _LIVE_GATE_LOCK:
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    # ``_live_gate_pending`` denies at the runner (``authz_mixin``) until this edit is loaded.
+    if not _LIVE_GATE_LOCK.acquire(blocking=not on_loop):
+        adapter._live_gate_pending = True
+        return False
+    try:
         if version == adapter._live_gate_version:
             return False
         from hermes_constants import get_routing_process_hermes_home, hermes_home_key
         launch = hermes_home_key(home) == hermes_home_key(get_routing_process_hermes_home())
         with _owner_scope(home):
-            return _reload_live_gate_extra(adapter, keys, version, on_reload, launch=launch)
+            return _reload_live_gate_extra(adapter, keys, version, on_reload, launch=launch, wait=not on_loop)
+    finally:
+        _LIVE_GATE_LOCK.release()
 
 
 def _reload_live_gate_extra(adapter: Any, keys: Iterable[str], version: tuple,
-                            on_reload: Optional[Callable[[], None]], launch: bool = False) -> bool:
+                            on_reload: Optional[Callable[[], None]], launch: bool = False,
+                            wait: bool = True) -> bool:
+    from gateway.bridged_env import PluginWorkPending
     from gateway.config import PlatformConfig, load_gateway_config
     # The launch profile's YAML lists live in the process env: its load bridges them even under its
     # bound scope, and the installed launch mapping (frozen env + .env) then takes them, so the gate
     # below and the runner's env check both read the edited lists (multiplexed: launch_secret_scope).
     token = _LAUNCH_GATE_RELOAD.set(launch)
     try:  # ONE checked load: the fallback env-only config would drop the YAML-held lists
-        loaded = load_gateway_config(strict=True)
+        loaded = load_gateway_config(strict=True) if wait else load_gateway_config(strict=True, wait=False)
+    except PluginWorkPending:
+        adapter._live_gate_pending = True
+        return False
     except Exception:
+        adapter._live_gate_pending = False  # an unloadable edit keeps the last good lists
         if getattr(adapter, "_live_gate_failed_version", None) != version:  # once per edit, not per event
             adapter._live_gate_failed_version = version
             logger.warning("[%s] config.yaml changed but cannot be loaded; keeping the current allowlists",
@@ -551,6 +570,7 @@ def _reload_live_gate_extra(adapter: Any, keys: Iterable[str], version: tuple,
         on_reload()
     # Retry this same edit after a transient read failure, without requiring a second write.
     adapter._live_gate_version = version
+    adapter._live_gate_pending = False
     return True
 
 

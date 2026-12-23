@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from gateway.bot_loop_guard import BotLoopGuard
-from gateway.config import Platform
+from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
 from gateway.session import SessionSource
 from gateway.session_identity import receiving_bridge_home
 from gateway.whatsapp_identity import (
@@ -85,8 +85,22 @@ def _registry_entry(platform):
     with contextlib.suppress(Exception):
         from gateway.platform_registry import platform_registry
 
-        return platform_registry.get(platform.value)
+        return platform_registry.get_nowait(platform.value)
     return None
+
+
+def _policy_unresolved(platform) -> bool:
+    """True when *platform*'s authorization policy cannot be known yet: its allowlist names live only
+    on a registry entry that discovery or a deferred load has still to publish (neither core nor a
+    bundled declaration names them). Empty names then mean unknown, not "no allowlist"."""
+    if platform is None or platform.value in _BUILTIN_PLATFORM_VALUES or _registry_entry(platform) is not None:
+        return False
+    from gateway.platform_env import bundled_authz
+    if bundled_authz(platform.value):
+        return False
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.plugins import get_plugin_manager
+    return platform_registry.is_load_pending(platform.value) or not get_plugin_manager().discovery_settled
 
 
 def _coerce_allow_set(raw) -> set[str]:
@@ -952,7 +966,12 @@ class GatewayAuthorizationMixin:
         if source.platform == Platform.WEBHOOK or getattr(_registry_entry(source.platform), "trusted_inbound", False) is True:
             return True
 
+        if _policy_unresolved(source.platform):
+            return False
         adapter_profile = self._adapter_profile_for_source(source)
+        # A config.yaml edit this adapter could not load yet may revoke what its lists still grant.
+        if getattr(self._authorization_adapter(source.platform, adapter_profile), "_live_gate_pending", False) is True:
+            return False
         chat_type_norm = str(source.chat_type or "").strip().lower()
         is_group = chat_type_norm in _GROUP_CHAT_TYPES
         is_group_or_forum = chat_type_norm in _GROUP_FORUM_TYPES
@@ -1033,7 +1052,7 @@ class GatewayAuthorizationMixin:
             and "unauthorized_dm_behavior" in self._config_extra(platform)
         ):
             return config.get_unauthorized_dm_behavior(platform)
-        if platform == Platform.EMAIL:
+        if platform == Platform.EMAIL or _policy_unresolved(platform):
             return "ignore"
         if config and hasattr(config, "unauthorized_dm_behavior") and config.unauthorized_dm_behavior != "pair":
             return config.unauthorized_dm_behavior

@@ -38,6 +38,7 @@ from hermes_cli.middleware import VALID_MIDDLEWARE
 from hermes_cli.plugin_capabilities import plugin_capability_granted
 from hermes_cli.relay_plugin_cutover import RELAY_PLUGINS_CONFIG_ENV, legacy_relay_plugin_keys
 # Sibling modules' names are re-exported here (origin) so plugins and tests keep one import path.
+from gateway.bridged_env import run_after_env_lock
 from hermes_cli.plugins_manifest import (
     _CONFIG_SCHEMA_TYPES, SUPPORTED_MANIFEST_VERSION, PluginManifest, _portable_data_namespace,
     manifest_key, parse_manifest_file, resolve_module_origin, resolve_plugin_load_order, validate_config_schema,
@@ -508,6 +509,12 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # whole sweep, so return where the locked re-entry used to. Every other caller waits for
             # an unsettled sweep.
             return
+        if not force and not self._discovery_lock._is_owned():  # ty: ignore[unresolved-attribute]
+            # A config load must not wait here, or run a sweep, while it holds the YAML env lock.
+            if self._discovered and self._discovery_lock.acquire(blocking=False):
+                self._discovery_lock.release()  # nothing in flight
+            elif run_after_env_lock(("discover", self.scope_key), self.discover_and_load):
+                return
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             if self._discovered and not force:
                 return
@@ -1021,7 +1028,11 @@ def discover_plugins(force: bool = False) -> None:
 
     if safe_worker_enabled():
         return
-    _join_background_discovery()
+    thread = _background_discovery_thread
+    if not (thread is not None and thread.is_alive() and thread is not threading.current_thread()
+            and not in_plugin_load_worker()
+            and run_after_env_lock(("background-discovery",), _join_background_discovery)):
+        _join_background_discovery()
     get_plugin_manager().discover_and_load(force=force)
 
 

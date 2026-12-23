@@ -21,6 +21,8 @@ from gateway.platform_adapter import (
 )
 from hermes_constants import hermes_home_key
 
+from gateway.bridged_env import run_after_env_lock
+
 logger = logging.getLogger(__name__)
 # The verdict of an ``ensure_deps`` an async gateway caller already ran in an executor (#125607).
 _OFF_LOOP_DEPS_RESULT: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
@@ -359,8 +361,14 @@ class PlatformRegistry:
             self._prune_scope(scope)
             return True
 
-    def _resolve(self, name: str, scope: Optional[str] = None) -> None:
-        """Run the deferred loader for *name* if one is pending."""
+    def _resolve(self, name: str, scope: Optional[str] = None, *, wait: bool = True) -> None:
+        """Run the deferred loader for *name* if one is pending. ``wait=False`` leaves a load another
+        thread is running alone."""
+        active = scope or self.current_scope_key()
+        # Never load, or wait for a load, under the YAML env lock: the loader takes the discovery lock.
+        if (self.is_load_pending(name, scope=active) and not {(active, name), (None, name)} & self._loading.get()
+                and run_after_env_lock(("platform", active, name), lambda: self._resolve(name, active))):
+            return
         loader: Optional[_Loader] = None
         is_loader = False
         with self._lock:
@@ -392,6 +400,8 @@ class PlatformRegistry:
                 logger.warning("Deferred platform '%s' recursively requested while loading", name)
                 return
         if not is_loader:
+            if not wait:
+                return
             event.wait()
             # Teardown may have restored an older deferred generation while cancelling the one
             # we waited for; resolve that predecessor instead of a one-shot false negative.
@@ -546,6 +556,29 @@ class PlatformRegistry:
         with self._lock:
             entries, _deferred = self._scope_maps(scope)
             return entries.get(name) or self._entries.get(name)
+
+    def get_nowait(self, name: str) -> Optional[PlatformEntry]:
+        """:meth:`get` for an event loop: never waits on another thread's discovery lock or load. A
+        pending platform loads here only when both are free; otherwise None, and
+        :meth:`is_load_pending` stays true."""
+        scope = self.current_scope_key()
+        if self.is_load_pending(name):
+            from hermes_cli.plugins import get_plugin_manager
+            lock = get_plugin_manager()._discovery_lock
+            if lock.acquire(blocking=False):  # held across the load: the loader re-enters it
+                try:
+                    self._resolve(name, scope, wait=False)
+                finally:
+                    lock.release()
+        with self._lock:
+            entries, _deferred = self._scope_maps(scope)
+            return entries.get(name) or self._entries.get(name)
+
+    def is_load_pending(self, name: str, *, scope: Optional[str] = None) -> bool:
+        """True while *name*'s deferred loader has not finished."""
+        scope = scope or self.current_scope_key()
+        with self._lock:
+            return name not in self._scope_maps(scope)[0] and self._load_pending(scope, name)
 
     def all_entries(self) -> list[PlatformEntry]:
         """Return all registered platform entries."""

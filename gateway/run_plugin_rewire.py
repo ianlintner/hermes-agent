@@ -256,12 +256,24 @@ def _retire_native_handlers(cleanup: Optional[Callable[[], None]], adapter: Any,
                        adapter.name, plugin_name, exc_info=True)
 
 
-def snapshot_platform_factories(manager: Any, platform: str) -> list[tuple]:
+def snapshot_platform_factories(manager: Any, platform: str) -> Optional[list[tuple]]:
     """``(factory, plugin_name, owner_module)`` read under the discovery lock, so a sweep finishing
-    between the registry read and the owner lookup cannot pair an old factory with the new module."""
-    with getattr(manager, "_discovery_lock", None) or contextlib.nullcontext():
+    between the registry read and the owner lookup cannot pair an old factory with the new module.
+    None on an event loop while another thread holds that lock: the loop never waits for it."""
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    lock = getattr(manager, "_discovery_lock", None)
+    if lock is not None and not lock.acquire(blocking=not on_loop):
+        return None
+    try:
         return [(factory, name, factory_owner_module(factory, manager, name))
                 for factory, name in manager.get_platform_handler_factories(platform)]
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def wire_platform_handlers(adapter: Any, native: Any, factories: list[tuple]) -> None:

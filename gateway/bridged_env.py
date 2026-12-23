@@ -8,14 +8,96 @@ post-update restart path, which must import nothing heavy (``hermes_cli.update_c
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import os
 import threading
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional, TypeVar
+
+T = TypeVar("T")
 
 BRIDGED_ENV_MARKER_PREFIX = "HERMES_BRIDGED_"
 # Held for a whole bridging load (``gateway.platforms._shared.yaml_env_refresh``): its writes publish all-or-nothing.
+# Writers take it through ``holding_yaml_env_lock``.
+#
+# Lock order: a holder of this lock never waits for plugin work (the discovery lock, a discovery
+# thread, a deferred platform loader), because plugin code holding those reads and writes the bridge
+# (#168172). A load that needs such work is rolled back and replayed (``publish_bridged_env``).
 YAML_ENV_LOCK = threading.RLock()
+# Per thread: ``depth`` of its holds, the plugin work ``queued`` by this attempt, and what ``failed``.
+_HOLD = threading.local()
+
+
+class PluginWorkPending(Exception):
+    """The load needs plugin work that cannot be waited for here: under ``YAML_ENV_LOCK``, or on a
+    caller that must not wait (``publish_bridged_env(wait=False)``)."""
+
+
+@contextlib.contextmanager
+def holding_yaml_env_lock() -> Iterator[None]:
+    with YAML_ENV_LOCK:
+        _HOLD.depth = getattr(_HOLD, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            _HOLD.depth -= 1
+
+
+def run_after_env_lock(key: tuple, work: Callable[[], Any]) -> bool:
+    """Call where this thread is about to wait for plugin work. True: it holds ``YAML_ENV_LOCK`` in a
+    replayable load, so *work* is queued for after the release and the caller carries on without its
+    result (the load is discarded). Re-raises what the same work raised on an earlier attempt."""
+    queued = getattr(_HOLD, "queued", None)
+    if queued is None or not getattr(_HOLD, "depth", 0):
+        return False
+    if key in _HOLD.failed:
+        raise _HOLD.failed[key]
+    queued[key] = work
+    return True
+
+
+def check_no_plugin_work_queued() -> None:
+    """Raise inside the transaction of a load that skipped plugin work, so it rolls back."""
+    if getattr(_HOLD, "queued", None):
+        raise PluginWorkPending("the load needs plugin work first")
+
+
+def publish_bridged_env(load: Callable[[], T], *, wait: bool = True) -> T:
+    """``load()``, a bridging transaction ending in ``check_no_plugin_work_queued``, replayed until it
+    needs no plugin work. The work runs here between attempts, with no bridge lock held. No timeout:
+    giving up would publish a config without a configured platform. ``wait=False`` (an event loop)
+    hands the work to a thread and raises :class:`PluginWorkPending`."""
+    if getattr(_HOLD, "depth", 0) or getattr(_HOLD, "queued", None) is not None:
+        return load()  # nested: the outermost load replays
+    failed: dict = {}
+    while True:
+        queued: dict = {}
+        _HOLD.queued, _HOLD.failed = queued, failed
+        try:
+            result = load()
+        except Exception:
+            if not queued:
+                raise
+        else:
+            if not queued:
+                return result
+        finally:
+            _HOLD.queued = _HOLD.failed = None
+        if not wait:
+            context = contextvars.copy_context()
+            threading.Thread(target=context.run, args=(_run_queued, queued, {}), daemon=True,
+                             name="bridge-plugin-work").start()
+            raise PluginWorkPending("plugin work is still running")
+        _run_queued(queued, failed)
+
+
+def _run_queued(queued: dict, failed: dict) -> None:
+    for key, work in queued.items():
+        try:
+            work()
+        except Exception as exc:  # the replay raises it where the load would have met it
+            failed[key] = exc
 
 
 def bridged_env_digest(value: Optional[str]) -> Optional[str]:

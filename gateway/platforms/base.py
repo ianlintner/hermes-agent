@@ -35,6 +35,8 @@ from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy as _sh
 
 logger = logging.getLogger(__name__)
 
+_PLUGIN_REWIRE_RETRY_SECONDS = 0.5
+
 
 # Audio exts for native audio delivery; Telegram's narrower sets stay separate (.m2a is audio to
 # Hermes but not to sendAudio).
@@ -2110,6 +2112,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     # ``None`` = ``connect()`` has not wired yet.
     _plugin_handler_native: Any = None
     _plugin_handlers_wired: Optional[dict] = None
+    _plugin_rewire_retry: Optional[asyncio.TimerHandle] = None
 
     def _wire_plugin_handlers(self, native: Any = None) -> None:
         """Invoke plugin-registered native handler factories (``ctx.register_platform_handler``)
@@ -2125,7 +2128,17 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             return
         if self._plugin_handler_native is not native or self._plugin_handlers_wired is None:
             self._plugin_handler_native, self._plugin_handlers_wired = native, {}
+        if factories is None:
+            if self._plugin_rewire_retry is None:
+                self._plugin_rewire_retry = asyncio.get_running_loop().call_later(
+                    _PLUGIN_REWIRE_RETRY_SECONDS, self._retry_plugin_rewire, native)
+            return
         wire_platform_handlers(self, native, factories)
+
+    def _retry_plugin_rewire(self, native: Any) -> None:
+        self._plugin_rewire_retry = None
+        if self._plugin_handler_native is native:  # a rebuilt client wires itself
+            self.rewire_plugin_handlers()
 
     def rewire_plugin_handlers(self) -> None:
         """Register handlers of plugins loaded AFTER ``connect()`` wired the first batch (#87770);

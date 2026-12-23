@@ -930,12 +930,16 @@ class GatewayConfig:
         return "public" if choice is None else choice
 
 
-def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
+def load_gateway_config(*, strict: bool = False, wait: bool = True) -> GatewayConfig:
     """Load gateway configuration. Priority: env > ~/.hermes/config.yaml > legacy gateway.json > defaults.
 
     ``strict=True`` raises a config.yaml failure instead of falling back to env + gateway.json: a live
-    allowlist refresh keeps its last good lists rather than apply an env-only config."""
+    allowlist refresh keeps its last good lists rather than apply an env-only config.
+
+    ``wait=False`` (an event loop) raises ``bridged_env.PluginWorkPending`` instead of waiting for
+    plugin discovery or a deferred platform to load."""
     from gateway import config_loader
+    from gateway.bridged_env import check_no_plugin_work_queued, publish_bridged_env
     from gateway.platforms._shared import gate_config_version, yaml_env_transaction
 
     _home = get_hermes_home()
@@ -943,8 +947,13 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     gw_data = config_loader.load_legacy_gateway_json(_home)
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
-    with yaml_env_transaction():
-        config = _load_gateway_config_layers(_home, gw_data, strict)
+    def publish() -> GatewayConfig:
+        with yaml_env_transaction():
+            loaded = _load_gateway_config_layers(_home, gw_data, strict)
+            check_no_plugin_work_queued()
+        return loaded
+
+    config = publish_bridged_env(publish, wait=wait)
     for platform_config in config.platforms.values():
         platform_config.loaded_version = version
     config.loaded_from_home = True
