@@ -361,12 +361,21 @@ class PlatformRegistry:
             self._prune_scope(scope)
             return True
 
+    def _refuses_load(self, name: str, scope: str) -> bool:
+        """True when :meth:`_resolve` would leave *name* pending on this thread (a recursive request, or a
+        load requested from a plugin-load worker inside a load): queuing it would replay forever."""
+        loading = self._loading.get()
+        if not loading:
+            return False
+        from hermes_cli.plugins_loader import in_plugin_load_worker
+        return bool({(scope, name), (None, name)} & loading) or in_plugin_load_worker()
+
     def _resolve(self, name: str, scope: Optional[str] = None, *, wait: bool = True) -> None:
         """Run the deferred loader for *name* if one is pending. ``wait=False`` leaves a load another
         thread is running alone."""
         active = scope or self.current_scope_key()
         # Never load, or wait for a load, under the YAML env lock: the loader takes the discovery lock.
-        if (self.is_load_pending(name, scope=active) and not {(active, name), (None, name)} & self._loading.get()
+        if (self.is_load_pending(name, scope=active) and not self._refuses_load(name, active)
                 and run_after_env_lock(("platform", active, name), lambda: self._resolve(name, active))):
             return
         loader: Optional[_Loader] = None
@@ -427,7 +436,7 @@ class PlatformRegistry:
                 self._cancelled_inflight.discard(load_key)
                 event.set()
         if was_cancelled:
-            self._resolve(name, active_scope)
+            self._resolve(name, active_scope, wait=wait)
 
     def is_deferred_load_cancelled(self, name: str, *, scope: Optional[str] = None) -> bool:
         """Whether ownership teardown cancelled an in-flight loader."""

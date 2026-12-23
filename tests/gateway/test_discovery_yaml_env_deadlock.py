@@ -227,6 +227,27 @@ def test_a_failing_discovery_does_not_replay_forever(manager, monkeypatch):
     assert len(results) == 1
 
 
+def test_a_load_from_a_plugin_load_worker_does_not_replay_forever(manager, monkeypatch):
+    """A deferred platform's ``register()`` runs on a deadline worker, which may not start a sibling load."""
+    from gateway.config import load_gateway_config
+    from hermes_cli import plugins_loader
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(f"platforms:\n  {_PLATFORM}:\n    enabled: true\n",
+                                                   encoding="utf-8")
+    manager.discover_and_load()
+    platform_registry.register_deferred(_PLATFORM, lambda: None, scope=manager.scope_key)
+    monkeypatch.setattr(plugins_loader, "in_plugin_load_worker", lambda: True)
+    results: list = []
+
+    def nested_load() -> None:
+        platform_registry._loading.set(frozenset({(manager.scope_key, "the-outer-platform")}))
+        results.append(load_gateway_config())
+
+    assert _join(_run(nested_load)) == [True]
+    assert len(results) == 1
+
+
 def _held_discovery_lock(manager):
     holding, release = threading.Event(), threading.Event()
 
