@@ -500,8 +500,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             return
         if not force and (self.discovery_settled or (self._discovered and in_plugin_load_worker())):
             # Settled: nothing to wait for, so take no lock. The discovery lock is also held outside
-            # sweeps (a memory provider's ``collect()`` runs its register()), and callers such as
-            # ``load_gateway_config`` already hold YAML_ENV_LOCK: they must not queue behind that.
+            # sweeps (a memory provider's ``collect()`` runs its register(), which can start a plugin
+            # host that follows the YAML env bridge under YAML_ENV_LOCK), and callers such as
+            # ``load_gateway_config`` already hold YAML_ENV_LOCK: waiting here deadlocked them.
             # A plugin whose register() re-enters discovery (importing model_tools does) runs on a
             # deadline worker that cannot re-acquire the sweep's RLock; the flag is already set for the
             # whole sweep, so return where the locked re-entry used to. Every other caller waits for
