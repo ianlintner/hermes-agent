@@ -278,6 +278,7 @@ def _patch_buzz_registry(monkeypatch, allowed_users_env="BUZZ_ALLOWED_USERS"):
         return real_get(key)
 
     monkeypatch.setattr(platform_registry, "get", _get)
+    monkeypatch.setattr(platform_registry, "get_nowait", _get)  # the authorization path's lookup
 
 
 def test_secondary_buzz_extra_allowed_users_authorizes_listed_user(monkeypatch):

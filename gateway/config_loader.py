@@ -549,8 +549,12 @@ def with_yaml_fallback(home: Path, read: Callable[[], T], fallback: Callable[[],
     re-raises instead. Every reader that merges config.yaml's platform blocks outside the loader
     goes through here, so a block the gateway itself shrugs off cannot fail a standalone reader
     (cron delivery, the left-core migration, a routed profile's channel overrides)."""
+    from gateway.bridged_env import PluginWorkPending
+
     try:
         return read()
+    except PluginWorkPending:
+        raise  # not a config.yaml failure: the load is replayed (``publish_bridged_env``)
     except Exception as e:
         if strict:
             raise
@@ -613,6 +617,8 @@ def load_yaml_layer(home: Path, gw_data: dict) -> None:
 
 def _load_yaml_layer(home: Path, gw_data: dict) -> None:
     """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
+    from gateway.bridged_env import check_no_plugin_work_queued
+
     yaml_cfg = read_yaml_layers(home)
     if not yaml_cfg:
         return
@@ -635,6 +641,7 @@ def _load_yaml_layer(home: Path, gw_data: dict) -> None:
         cancel_yaml_env_refresh()
         logger.debug("plugin discovery skipped: %s", e, exc_info=True)
         registry = None
+    check_no_plugin_work_queued()  # abort before plugin hooks run against a partial registry
 
     # Only platforms this profile configures (a block above, a gateway.json row, their env/.env) are
     # materialized: importing every deferred adapter to read its hooks cost each cold start ~0.5 s.
@@ -643,6 +650,7 @@ def _load_yaml_layer(home: Path, gw_data: dict) -> None:
         from gateway.platform_activation import activation_predicate
         entries, unresolved = registry.configured_load(activation_predicate(
             yaml_cfg=yaml_cfg, platform_names=platforms_data, home=home, registry=registry))
+        check_no_plugin_work_queued()
         if unresolved:  # a configured platform that did not load has not had its settings deleted
             from gateway.platforms._shared import cancel_yaml_env_refresh
             cancel_yaml_env_refresh()

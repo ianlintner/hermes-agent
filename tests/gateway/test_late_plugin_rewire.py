@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.waiting import async_wait_until
 from gateway.config import PlatformConfig, Platform
 from gateway.platforms import base
 from gateway.run_plugin_rewire import GatewayPluginRewireMixin, reload_plugins_verb
@@ -483,7 +484,8 @@ def test_load_and_go_live_rewires_live_adapter_without_new_plugins():
         try:
             runner._subscribe_plugin_rewire(mgr)
             await asyncio.to_thread(load_and_go_live, "capture_demo")
-            await asyncio.sleep(0)
+            # The loop does not wait for the discovery lock ``_go_live`` still holds: it re-wires on retry.
+            await async_wait_until(lambda: sys.modules["hermes_plugins.capture_demo"]._state["calls"] == 1)
         finally:
             unsub()
 
