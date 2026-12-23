@@ -8,14 +8,52 @@ post-update restart path, which must import nothing heavy (``hermes_cli.update_c
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import threading
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 BRIDGED_ENV_MARKER_PREFIX = "HERMES_BRIDGED_"
-# Held for a whole bridging load (``gateway.platforms._shared.yaml_env_refresh``): its writes publish all-or-nothing.
+# Serializes bridge writers, for a whole bridging load (``gateway.platforms._shared.yaml_env_transaction``).
+# Take it only through ``writing_bridged_env``, so readers never have to.
 YAML_ENV_LOCK = threading.RLock()
+# Guards ``_BEFORE_WRITE``. A leaf: nothing else is ever acquired while it is held.
+_PUBLISHED_LOCK = threading.Lock()
+# While a write is in progress: (writer thread, env and bridged allow-all grant as it found them).
+_BEFORE_WRITE: Optional[tuple[int, dict, Optional[str]]] = None
+
+
+@contextlib.contextmanager
+def writing_bridged_env() -> Iterator[None]:
+    """Hold ``YAML_ENV_LOCK`` around writes to the bridged env. Other threads keep reading the state
+    from before them (``published_bridged_env``) until the outermost block exits."""
+    global _BEFORE_WRITE
+    from gateway.config_loader import bridged_allow_all_users
+
+    with YAML_ENV_LOCK:
+        if _BEFORE_WRITE is not None:  # only the lock's holder writes it: an outer block of this thread
+            yield
+            return
+        with _PUBLISHED_LOCK:
+            _BEFORE_WRITE = (threading.get_ident(), dict(os.environ), bridged_allow_all_users())
+        try:
+            yield
+        finally:
+            with _PUBLISHED_LOCK:
+                _BEFORE_WRITE = None
+
+
+def published_bridged_env() -> tuple[dict, Optional[str]]:
+    """``(env, bridged allow-all grant)`` as of the last complete write, never waiting for one in
+    progress: a load runs plugin discovery, and a reader that waited for it while holding the discovery
+    lock deadlocked the gateway (#168172). The writing thread reads its own writes."""
+    from gateway.config_loader import bridged_allow_all_users
+
+    with _PUBLISHED_LOCK:
+        if _BEFORE_WRITE is not None and _BEFORE_WRITE[0] != threading.get_ident():
+            return _BEFORE_WRITE[1], _BEFORE_WRITE[2]
+        return dict(os.environ), bridged_allow_all_users()
 
 
 def bridged_env_digest(value: Optional[str]) -> Optional[str]:
@@ -76,11 +114,7 @@ def follow_bridged_env(scope: dict) -> None:
     ``allow_all_users`` is bridged without a marker: a frozen grant the live env no longer holds was
     revoked (only the bridge clears it); a live one reaches the mapping via the secret snapshot's allow-all layer
     (``hermes_cli.secret_snapshot``)."""
-    from gateway.config_loader import bridged_allow_all_users
-
-    with YAML_ENV_LOCK:  # a load in progress is published all-or-nothing: never read its partial writes
-        live = dict(os.environ)
-        grant = bridged_allow_all_users()
+    live, grant = published_bridged_env()  # all-or-nothing: never a load's partial writes
     # Revoke the grant BEFORE touching the lists: another thread of this body may read the mapping
     # mid-update, and "no list, grant still on" would admit any sender for that one lookup.
     if grant is None and "GATEWAY_ALLOW_ALL_USERS" not in live:

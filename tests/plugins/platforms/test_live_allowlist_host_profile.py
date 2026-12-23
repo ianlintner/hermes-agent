@@ -268,9 +268,9 @@ def test_a_retracted_grant_goes_before_the_list_it_masked(monkeypatch):
     assert not any(not has_list and has_grant for _key, has_list, has_grant in scope.views), scope.views
 
 
-def test_following_snapshots_the_env_under_the_load_lock(monkeypatch):
-    """A load publishes all-or-nothing under YAML_ENV_LOCK; following reads the env only while
-    holding it, so it never sees a list rewritten without its marker (or the reverse)."""
+def test_following_snapshots_the_env_under_the_publish_lock(monkeypatch):
+    """A write starts only after publishing the state before it, under the publish lock; following reads
+    the live env only while holding that lock, so it never sees a list rewritten without its marker."""
     from collections.abc import MutableMapping
 
     from gateway import bridged_env
@@ -282,7 +282,7 @@ def test_following_snapshots_the_env_under_the_load_lock(monkeypatch):
             self._env = dict(env)
 
         def __getitem__(self, key):
-            seen.append(bridged_env.YAML_ENV_LOCK._is_owned())
+            seen.append(bridged_env._PUBLISHED_LOCK.locked())
             return self._env[key]
 
         def __iter__(self):
@@ -298,7 +298,7 @@ def test_following_snapshots_the_env_under_the_load_lock(monkeypatch):
             del self._env[key]
 
         def get(self, key, default=None):
-            seen.append(bridged_env.YAML_ENV_LOCK._is_owned())
+            seen.append(bridged_env._PUBLISHED_LOCK.locked())
             return self._env.get(key, default)
 
     monkeypatch.setattr(bridged_env.os, "environ", _Env(os.environ))
