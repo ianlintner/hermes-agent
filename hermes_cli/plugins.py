@@ -511,7 +511,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # load plugins for is suppressed too.
             return
         if not force:
-            if self._sweep_finished and (YAML_ENV_LOCK._is_owned() or (
+            if self._sweep_finished and (YAML_ENV_LOCK._is_owned() or (  # ty: ignore[missing-attribute] -- RLock
                     self._discovered and not self._sweeping and not self._unrefreshed)):
                 return
         if self._discovered and not force and in_plugin_load_worker():
@@ -533,7 +533,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
 
     def _await_secret_refresh(self) -> None:
         """Wait out another thread's post-sweep refresh. Not while holding either lock it may need."""
-        if self._discovery_lock._is_owned() or YAML_ENV_LOCK._is_owned():
+        if self._discovery_lock._is_owned() or YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
             return
         me = threading.get_ident()
         with self._refreshed:
@@ -1083,7 +1083,7 @@ def discover_plugins(force: bool = False) -> None:
         return
     manager = get_plugin_manager()
     # A YAML_ENV_LOCK holder must not wait for another thread's plugin work (see discover_and_load).
-    if not (manager._sweep_finished and YAML_ENV_LOCK._is_owned()):
+    if not (manager._sweep_finished and YAML_ENV_LOCK._is_owned()):  # ty: ignore[missing-attribute] -- RLock
         _join_background_discovery()
     manager.discover_and_load(force=force)
 
