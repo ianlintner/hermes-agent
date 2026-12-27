@@ -15,6 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from gateway.bridged_env import defer_plugin_work
+
 from gateway.platform_adapter import (
     AdapterFactory, ApprovalCard, Attachment, ChatInfo, ClarifyCard, Dispatch, Inbound, Media, Outbound,
     PlatformAdapter, Receipt, ReportFailure,
@@ -379,6 +381,12 @@ class PlatformRegistry:
                 from hermes_cli.plugins_loader import in_plugin_load_worker
                 if in_plugin_load_worker():
                     return  # on a deadline worker: never block on a sibling load the parent may hold the lock for; caller sees it unloaded
+            # Loading takes the plugin discovery lock and waiting depends on its holder: neither may
+            # happen under YAML_ENV_LOCK. A loader asking for its own platform falls through below.
+            pending = event is not None or (name not in entries and (
+                name in deferred or global_key in self._inflight or name in self._deferred))
+            if pending and not self._loading.get() & {scoped_key, global_key}:
+                defer_plugin_work(lambda: self._resolve(name, active_scope))
             if event is None and name not in entries:
                 loader = deferred.pop(name, None)
             if event is None and loader is None and name not in entries:

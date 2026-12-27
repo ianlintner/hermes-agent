@@ -15,6 +15,7 @@ from enum import Enum
 
 from hermes_cli.config import get_hermes_home
 from agent.secret_scope import current_secret_scope, get_secret as _get_secret
+from gateway.bridged_env import replay_outside_plugin_work
 from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
     DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
@@ -950,8 +951,12 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
         logger.debug("plugin discovery before the YAML layer failed: %s", e, exc_info=True)
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
-    with yaml_env_transaction():
-        config = _load_gateway_config_layers(_home, gw_data, strict)
+    def load() -> GatewayConfig:
+        with yaml_env_transaction():
+            return _load_gateway_config_layers(_home, gw_data, strict)
+
+    # A platform that is not materialized yet aborts the transaction, loads unlocked and replays.
+    config = replay_outside_plugin_work(load)
     for platform_config in config.platforms.values():
         platform_config.loaded_version = version
     config.loaded_from_home = True

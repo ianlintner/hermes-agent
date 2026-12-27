@@ -32,7 +32,7 @@ from hermes_constants import (
 from home_retirement import on_retire, retire
 from registration_lifecycle import replacement_coordinator
 from utils import env_var_enabled
-from gateway.bridged_env import YAML_ENV_LOCK
+from gateway.bridged_env import YAML_ENV_LOCK, defer_plugin_work
 from hermes_cli.commands import registered_command_key
 from hermes_cli.config import load_config_readonly
 from hermes_cli.config_env_routing import note_loaded_plugin_env
@@ -520,6 +520,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # deadline worker that cannot re-acquire the sweep's RLock; the flag is already set for the
             # whole sweep, so return where the locked re-entry used to. Every other caller still waits.
             return
+        if not force and not self._discovery_lock._is_owned():  # ty: ignore[missing-attribute] -- RLock
+            defer_plugin_work(lambda: (_join_background_discovery(), self.discover_and_load()), discovery=True)
         self._sweep(force)
         self._await_secret_refresh()
 
@@ -1123,7 +1125,7 @@ def discover_plugins(force: bool = False) -> None:
         return
     manager = get_plugin_manager()
     # A YAML_ENV_LOCK holder must not wait for another thread's plugin work (see discover_and_load).
-    if not (manager._sweep_finished and YAML_ENV_LOCK._is_owned()):  # ty: ignore[missing-attribute] -- RLock
+    if not YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
         _join_background_discovery()
     manager.discover_and_load(force=force)
 

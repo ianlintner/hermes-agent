@@ -11,11 +11,54 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
+
+T = TypeVar("T")
 
 BRIDGED_ENV_MARKER_PREFIX = "HERMES_BRIDGED_"
 # Held for a whole bridging load (``gateway.platforms._shared.yaml_env_refresh``): its writes publish all-or-nothing.
 YAML_ENV_LOCK = threading.RLock()
+
+
+class PluginWorkPending(BaseException):
+    """A replayable load holding ``YAML_ENV_LOCK`` needs plugin work. Not an ``Exception``: no fallback
+    on the way out may treat it as a failed discovery and drop a configured platform."""
+
+    def __init__(self, work: Callable[[], object]) -> None:
+        super().__init__("plugin work needed under YAML_ENV_LOCK")
+        self.work = work
+
+
+_REPLAY = threading.local()
+
+
+def defer_plugin_work(work: Callable[[], object], *, discovery: bool = False) -> None:
+    """Call before running or waiting for plugin work: inside ``replay_outside_plugin_work`` with
+    ``YAML_ENV_LOCK`` held, abort the load so *work* runs with it released. A *discovery* that already
+    failed for this load raises that failure instead of being tried again."""
+    if getattr(_REPLAY, "active", False) and YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
+        if discovery and _REPLAY.failure is not None:
+            raise _REPLAY.failure
+        raise PluginWorkPending(work)
+
+
+def replay_outside_plugin_work(load: Callable[[], T]) -> T:
+    """Run *load* (which takes ``YAML_ENV_LOCK`` and rolls back when it raises) until it needs no plugin
+    work under that lock. A load nested in one that already holds it leaves the replay to the outer one."""
+    if YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
+        return load()
+    _REPLAY.active, _REPLAY.failure = True, None
+    try:
+        while True:
+            try:
+                return load()
+            except PluginWorkPending as pending:
+                try:
+                    pending.work()
+                except Exception as e:  # health: allow BLE001 -- the replayed load handles it as before
+                    _REPLAY.failure = e
+    finally:
+        _REPLAY.active, _REPLAY.failure = False, None
 
 
 def bridged_env_digest(value: Optional[str]) -> Optional[str]:
