@@ -255,8 +255,8 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
         manager = get_plugin_manager()
         # Other forced passes (a reload-plugins verb, the dashboard) do not take the go-live lock, so the
         # reads share the discovery lock with the pass that produced them.
+        manager.discover_and_load(force=True)  # not under the lock: its secret refresh takes YAML_ENV_LOCK
         with manager._discovery_lock:
-            manager.discover_and_load(force=True)
             activation = find_activation(activation_summaries(manager), name)
             blocked = None if activation else find_activation(dependency_blocked_summaries(manager), name)
             failed = activation is None and _plugin_load_failed(manager, name)
