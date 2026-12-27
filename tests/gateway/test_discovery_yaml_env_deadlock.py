@@ -299,3 +299,113 @@ def test_a_bridge_lock_holder_does_not_wait_for_a_forced_sweep(manager):
 
     assert _join(sweeper, _run(under_bridge_lock)) == [True, True]
     assert done == ["returned"]
+
+
+def _deferred_platform(manager, inside=lambda: None) -> list[bool]:
+    """A configured platform that is only a deferred loader, shaped like the production one (it takes D).
+    Returns, per load, whether the loading thread held Y."""
+    from gateway.bridged_env import YAML_ENV_LOCK
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(
+        f"platforms:\n  {_PLATFORM}:\n    enabled: true\n    extra:\n      room: kept\n", encoding="utf-8")
+    under_bridge_lock: list[bool] = []
+
+    def loader() -> None:
+        under_bridge_lock.append(YAML_ENV_LOCK._is_owned())
+        inside()
+        with manager._discovery_lock:
+            platform_registry.register(PlatformEntry(
+                name=_PLATFORM, label="d", adapter_factory=lambda _c: None, check_fn=lambda: True,
+                source="plugin"), scope=manager.scope_key)
+
+    platform_registry.register_deferred(_PLATFORM, loader, scope=manager.scope_key)
+    return under_bridge_lock
+
+
+def _room(results: list) -> str:
+    [config] = results
+    return config.platforms[Platform(_PLATFORM)].extra["room"]
+
+
+def _bridge_writer_holding_discovery(manager, when: threading.Event) -> threading.Thread:
+    """A thread that takes D and, once *when* fires, needs Y."""
+    holding = threading.Event()
+
+    def holder() -> None:
+        with manager._discovery_lock:
+            holding.set()
+            when.wait(_JOIN_SECONDS)
+            _write_bridge()
+
+    thread = _run(holder)
+    assert holding.wait(_JOIN_SECONDS)
+    return thread
+
+
+def test_a_cold_deferred_platform_loads_outside_the_bridge_lock(manager, monkeypatch):
+    manager.discover_and_load()
+    reached = threading.Event()
+    under_bridge_lock = _deferred_platform(manager, inside=reached.set)
+    held = _bridge_writer_holding_discovery(manager, reached)
+    load = _Load(monkeypatch)
+
+    assert _join(held, load.start()) == [True, True]
+    assert under_bridge_lock == [False]
+    assert _room(load.results) == "kept"
+
+
+def test_a_config_load_waits_for_an_in_flight_platform_outside_the_bridge_lock(manager, monkeypatch):
+    manager.discover_and_load()
+    loading, finish = threading.Event(), threading.Event()
+
+    def slow() -> None:
+        loading.set()
+        finish.wait(_JOIN_SECONDS * 3)
+
+    _deferred_platform(manager, inside=slow)
+    first = _run(lambda: platform_registry._resolve(_PLATFORM, manager.scope_key))
+    assert loading.wait(_JOIN_SECONDS)
+    load = _Load(monkeypatch)
+    waiting = load.start()
+    assert load.at_discovery.wait(_JOIN_SECONDS)
+    writer = _run(_write_bridge)  # needs Y while the load waits for the platform
+
+    assert _join(writer) == [True], "the config load waited for a platform under the bridge lock"
+    finish.set()
+    assert _join(first, waiting) == [True, True]
+    assert _room(load.results) == "kept"
+
+
+def test_the_first_discovery_fallback_does_not_wait_under_the_bridge_lock(manager, monkeypatch):
+    """The discovery before the transaction failed and no sweep has ever finished."""
+    from hermes_cli import plugins
+
+    real, calls, under_lock = plugins.discover_plugins, [], threading.Event()
+
+    def fail_once(force: bool = False) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("transient")
+        under_lock.set()
+        real(force=force)
+
+    monkeypatch.setattr(plugins, "discover_plugins", fail_once)
+    held = _bridge_writer_holding_discovery(manager, under_lock)
+    from gateway.config import load_gateway_config
+
+    assert _join(held, _run(load_gateway_config)) == [True, True]
+    assert manager._sweep_finished
+
+
+def test_a_sweep_that_always_fails_ends_the_config_load(manager):
+    from gateway.config import load_gateway_config
+
+    def broken() -> None:
+        raise RuntimeError("broken sweep")
+
+    manager._discover_and_load_inner = broken
+    results: list = []
+
+    assert _join(_run(lambda: results.append(load_gateway_config()))) == [True]
+    assert len(results) == 1
