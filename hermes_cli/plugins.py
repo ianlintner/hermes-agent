@@ -31,6 +31,7 @@ from hermes_constants import (
 )
 from registration_lifecycle import replacement_coordinator
 from utils import env_var_enabled
+from gateway.bridged_env import YAML_ENV_LOCK
 from hermes_cli.commands import registered_command_key
 from hermes_cli.config import load_config_readonly
 from hermes_cli.config_env_routing import note_loaded_plugin_env
@@ -306,6 +307,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._discovered: bool = False
         # Set once a sweep has finished: ``_discovered`` flips when one starts (re-entrancy guard).
         self._sweep_finished: bool = False
+        self._sweeping = False  # a forced sweep keeps both flags above set while it runs
+        # Threads whose sweep still owes the secret refresh, which runs after they release the lock.
+        self._unrefreshed: set[int] = set()
+        self._refreshed = threading.Condition()
         # A delivery waited the full budget for this manager's sweep once: its later deliveries stop waiting.
         self._sweep_wait_abandoned: bool = False
         # The plugin tree the last sweep ran against (``plugin_tree_signature`` under ``owner_home``); None
@@ -495,19 +500,56 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
 
     def discover_and_load(self, force: bool = False) -> None:
         """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
-        changes / new bundled backends become visible in long-lived sessions."""
+        changes / new bundled backends become visible in long-lived sessions.
+
+        Lock order is ``_discovery_lock`` then ``YAML_ENV_LOCK``: a thread holding the latter never
+        waits here once a sweep has ever finished, and reads the registry as it stands."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled() or plugin_discovery_suppressed():
             # Safe workers never discover; a config-only read of a profile this process must not
             # load plugins for is suppressed too.
             return
+        if not force:
+            if self._sweep_finished and (YAML_ENV_LOCK._is_owned() or (
+                    self._discovered and not self._sweeping and not self._unrefreshed)):
+                return
         if self._discovered and not force and in_plugin_load_worker():
             # A plugin whose register() re-enters discovery (importing model_tools does) runs on a
             # deadline worker that cannot re-acquire the sweep's RLock; the flag is already set for the
             # whole sweep, so return where the locked re-entry used to. Every other caller still waits.
             return
-        with self._discovery_lock, _plugin_home_scope(self.owner_home):
+        self._sweep(force)
+        self._await_secret_refresh()
+
+    @contextmanager
+    def _marked_sweeping(self) -> Iterator[bool]:
+        """Under ``_discovery_lock``: mark a sweep running; yields whether this thread already ran one."""
+        nested, self._sweeping = self._sweeping, True
+        try:
+            yield nested
+        finally:
+            self._sweeping = nested
+
+    def _await_secret_refresh(self) -> None:
+        """Wait out another thread's post-sweep refresh. Not while holding either lock it may need."""
+        if self._discovery_lock._is_owned() or YAML_ENV_LOCK._is_owned():
+            return
+        me = threading.get_ident()
+        with self._refreshed:
+            self._refreshed.wait_for(lambda: not self._unrefreshed or me in self._unrefreshed)
+
+    def _run_owed_secret_refresh(self) -> None:
+        try:
+            with _plugin_home_scope(self.owner_home):
+                self._refresh_secret_sources_after_discovery()
+        finally:
+            with self._refreshed:
+                self._unrefreshed.discard(threading.get_ident())
+                self._refreshed.notify_all()
+
+    def _sweep(self, force: bool) -> None:
+        with self._discovery_lock, _plugin_home_scope(self.owner_home), self._marked_sweeping() as nested:
             if self._discovered and not force:
                 return
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
@@ -548,16 +590,17 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             except BaseException:
                 self._discovered = False
                 raise
+            if not nested:  # a nested sweep is covered by the outer one's refresh
+                with self._refreshed:
+                    self._unrefreshed.add(threading.get_ident())
             self._sweep_finished = True
             loaded_after = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [k for k, old in loaded_before.items() if loaded_after.get(k) is not old]
             loaded_before_keys = frozenset(loaded_before)
             del loaded_before, loaded_after
-        # Outside _discovery_lock: refresh_installed_secret_scope() acquires YAML_ENV_LOCK while
-        # load_gateway_config() holds YAML_ENV_LOCK when calling discover_plugins() (AB-BA deadlock).
-        # Keep _plugin_home_scope so get_hermes_home() still resolves to this manager's owner_home.
-        with _plugin_home_scope(self.owner_home):
-            self._refresh_secret_sources_after_discovery()
+        # The refresh takes YAML_ENV_LOCK, so it runs with _discovery_lock released.
+        if not nested:
+            self._run_owed_secret_refresh()
         # Outside the lock: a listener (the gateway's re-wire) may read the registry from another thread.
         self._notify_plugin_loaded(loaded_before_keys)
         if reloaded_keys:
@@ -1038,8 +1081,11 @@ def discover_plugins(force: bool = False) -> None:
 
     if safe_worker_enabled():
         return
-    _join_background_discovery()
-    get_plugin_manager().discover_and_load(force=force)
+    manager = get_plugin_manager()
+    # A YAML_ENV_LOCK holder must not wait for another thread's plugin work (see discover_and_load).
+    if not (manager._sweep_finished and YAML_ENV_LOCK._is_owned()):
+        _join_background_discovery()
+    manager.discover_and_load(force=force)
 
 
 _background_discovery_thread: Optional[threading.Thread] = None

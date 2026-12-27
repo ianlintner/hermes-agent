@@ -941,6 +941,13 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     _home = get_hermes_home()
     version = gate_config_version()
     gw_data = config_loader.load_legacy_gateway_json(_home)
+    # Discover before the transaction takes YAML_ENV_LOCK: a sweep holds the discovery lock and may
+    # need YAML_ENV_LOCK, so waiting for it from inside deadlocks (#168172).
+    try:
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()  # idempotent
+    except Exception as e:
+        logger.debug("plugin discovery before the YAML layer failed: %s", e, exc_info=True)
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
     with yaml_env_transaction():
