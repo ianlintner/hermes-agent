@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -258,7 +259,10 @@ def test_settled_lookups_and_a_config_load_pass_while_an_unknown_thread_holds_di
         callers = [_run(call) for call in (discover_plugins, _ensure_plugins_discovered) * 6]
         callers.append(_run(load_gateway_config))
         callers.append(_run(lambda: follow_bridged_env({})))
-        assert all(_join(*callers)), "a settled lookup waited for the discovery lock"
+        deadline = time.monotonic() + _JOIN_SECONDS  # one budget, shorter than the holder's hold
+        for caller in callers:
+            caller.join(max(0.0, deadline - time.monotonic()))
+        assert not [c for c in callers if c.is_alive()], "a settled lookup waited for the discovery lock"
     finally:
         release()
 
