@@ -409,3 +409,21 @@ def test_a_sweep_that_always_fails_ends_the_config_load(manager):
 
     assert _join(_run(lambda: results.append(load_gateway_config()))) == [True]
     assert len(results) == 1
+
+
+def test_a_load_replayed_inside_the_unlocked_work_leaves_the_outer_replay_armed():
+    from gateway.bridged_env import YAML_ENV_LOCK, defer_plugin_work, replay_outside_plugin_work
+
+    passes: list[int] = []
+
+    def nested_load() -> None:
+        replay_outside_plugin_work(lambda: None)
+
+    def load() -> None:
+        with YAML_ENV_LOCK:
+            passes.append(1)
+            if len(passes) < 3:
+                defer_plugin_work(nested_load)
+
+    replay_outside_plugin_work(load)
+    assert len(passes) == 3
