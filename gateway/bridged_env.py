@@ -47,6 +47,8 @@ def replay_outside_plugin_work(load: Callable[[], T]) -> T:
     work under that lock. A load nested in one that already holds it leaves the replay to the outer one."""
     if YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
         return load()
+    # Restored on the way out: a plugin loading in ``pending.work`` may load the config itself.
+    outer = getattr(_REPLAY, "active", False), getattr(_REPLAY, "failure", None)
     _REPLAY.active, _REPLAY.failure = True, None
     try:
         while True:
@@ -58,7 +60,7 @@ def replay_outside_plugin_work(load: Callable[[], T]) -> T:
                 except Exception as e:  # health: allow BLE001 -- the replayed load handles it as before
                     _REPLAY.failure = e
     finally:
-        _REPLAY.active, _REPLAY.failure = False, None
+        _REPLAY.active, _REPLAY.failure = outer
 
 
 def bridged_env_digest(value: Optional[str]) -> Optional[str]:
