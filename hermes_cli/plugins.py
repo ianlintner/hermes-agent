@@ -311,7 +311,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._sweeping = False  # a forced sweep keeps both flags above set while it runs
         # Forced sweeps begun and ended, and who began the last: they tear the registry down and rebuild it.
         self._forced_started = self._forced_done = self._forced_by = 0
-        # Threads whose sweep still owes the secret refresh, which runs after they release the lock.
+        # Threads whose sweep still owes the post-release secret refresh.
         self._unrefreshed: set[int] = set()
         self._refreshed = threading.Condition()
         # A delivery waited the full budget for this manager's sweep once: its later deliveries stop waiting.
@@ -505,10 +505,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
         changes / new bundled backends become visible in long-lived sessions.
 
-        Lock order is ``_discovery_lock`` then ``YAML_ENV_LOCK``: a thread holding the latter never
-        waits here once a sweep has ever finished, and reads the registry as it stands.
-
-        *on_swept* reads a forced sweep's result before another sweep can replace it."""
+        Lock order: ``_discovery_lock`` then ``YAML_ENV_LOCK``; a holder of the latter never waits here
+        once a sweep has finished. *on_swept* reads this sweep's result before another replaces it."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled() or plugin_discovery_suppressed():
@@ -548,6 +546,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         """Around a config load holding ``YAML_ENV_LOCK``: a plugin a forced sweep has torn down and not yet
         rebuilt would read as settings deleted from config.yaml. Abort, wait with the lock released, replay."""
         done, started = self._forced_done, self._forced_started  # equal: none was running
+        # The sweep's own load cannot wait: stop it retracting, which happens before this block ends.
+        if done != started and self._in_forced_sweep():
+            from gateway.platforms._shared import cancel_yaml_env_refresh
+            cancel_yaml_env_refresh()
         try:
             yield
         except Exception:
@@ -556,15 +558,13 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._replay_if_reloaded(done, started)
 
     def _replay_if_reloaded(self, done: int, started: int) -> None:
-        if done == started == self._forced_started:
-            return
-        # A load made by the sweep itself cannot wait for it: it only must not retract anything.
-        if (in_plugin_load_worker() or self._discovery_lock._is_owned()  # ty: ignore[missing-attribute] -- RLock
-                or self._forced_by == threading.get_ident()):
-            from gateway.platforms._shared import cancel_yaml_env_refresh
-            cancel_yaml_env_refresh()
+        if done == started == self._forced_started or self._in_forced_sweep():
             return
         defer_plugin_work(self._wait_for_sweep)
+
+    def _in_forced_sweep(self) -> bool:
+        return (in_plugin_load_worker() or self._discovery_lock._is_owned()  # ty: ignore[missing-attribute] -- RLock
+                or self._forced_by == threading.get_ident())
 
     def _wait_for_sweep(self) -> None:
         with self._discovery_lock:
@@ -638,15 +638,20 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             reloaded_keys = [k for k, old in loaded_before.items() if loaded_after.get(k) is not old]
             loaded_before_keys = frozenset(loaded_before)
             del loaded_before, loaded_after
+            failure = None
             if on_swept is not None:
-                on_swept()
-        # The refresh takes YAML_ENV_LOCK, so it runs with _discovery_lock released.
-        if not nested:
+                try:
+                    on_swept()
+                except Exception as e:  # health: allow BLE001 -- re-raised after the refresh and listeners
+                    failure = e
+        if not nested:  # the refresh takes YAML_ENV_LOCK: _discovery_lock is released
             self._run_owed_secret_refresh()
         # Outside the lock: a listener (the gateway's re-wire) may read the registry from another thread.
         self._notify_plugin_loaded(loaded_before_keys)
         if reloaded_keys:
             self._notify_plugins_reloaded(reloaded_keys)
+        if failure is not None:
+            raise failure
 
     def _re_register_config_hooks_after_force(self) -> None:
         """Restore config-owned shell hooks/outbound webhooks after a force clear; each guarded
