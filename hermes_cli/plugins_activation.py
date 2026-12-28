@@ -262,8 +262,7 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
             swept.append((activation, blocked, failed, manager.get_portable_mcp_servers(),
                           plugin_skills(activation["key"]) if activation else []))
 
-        # Other forced passes (a reload-plugins verb, the dashboard) do not take the go-live lock, so the
-        # reads run inside the pass. Its secret refresh takes YAML_ENV_LOCK, so the lock is not held here.
+        # Other forced passes (reload-plugins, dashboard) skip the go-live lock: read inside this pass.
         manager.discover_and_load(force=True, on_swept=read)
         if not swept:  # this process skips discovery (safe mode)
             with manager._discovery_lock:

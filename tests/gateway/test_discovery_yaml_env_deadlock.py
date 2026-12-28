@@ -544,3 +544,59 @@ def test_partial_forced_sweep_does_not_retract_configured_bridge(manager, monkey
     manager.discover_and_load(force=True)
     load_gateway_config()
     assert key not in os.environ
+
+
+def test_a_failed_activation_summary_still_refreshes_and_releases_waiters(manager, monkeypatch):
+    from gateway.config import load_gateway_config
+    from hermes_cli import plugins_activation as activation
+
+    refreshed_under_lock: list[bool] = []
+    monkeypatch.setattr(manager, '_refresh_secret_sources_after_discovery',
+                        lambda: refreshed_under_lock.append(manager._discovery_lock._is_owned()))
+    manager.discover_and_load()
+    refreshed_under_lock.clear()
+
+    def fail_summary(_manager):
+        raise OSError('activation summary unavailable')
+
+    monkeypatch.setattr(activation, 'activation_summaries', fail_summary)
+    assert activation.go_live_outcome('some-plugin') == (None, True)
+
+    assert _join(_run(load_gateway_config)) == [True]
+    assert refreshed_under_lock == [False]
+
+
+def test_a_config_read_by_the_forced_sweep_itself_retracts_nothing(manager, monkeypatch):
+    from gateway.config import load_gateway_config
+    from gateway.platforms._shared import yaml_env_setter
+    from hermes_constants import get_hermes_home
+
+    name, key = 'deadlockchat', 'DEADLOCKCHAT_ROOM'
+    (get_hermes_home() / 'config.yaml').write_text(
+        'platforms:\n  deadlockchat:\n    enabled: true\n    extra:\n      room: keep\n', encoding='utf-8')
+
+    def register():
+        platform_registry.register(PlatformEntry(
+            name=name, label='Deadlock Chat', adapter_factory=lambda _cfg: None,
+            check_fn=lambda: True, source='plugin',
+            apply_yaml_config_fn=lambda _yaml, _effective: yaml_env_setter()(key, 'keep')),
+            scope=manager.scope_key)
+
+    manager.discover_and_load()
+    register()
+    load_gateway_config()
+    assert os.environ.get(key) == 'keep'
+    seen: list = []
+
+    def scan():
+        load_gateway_config()
+        seen.append(os.environ.get(key))
+        register()
+
+    monkeypatch.setattr(manager, 'unload', lambda: platform_registry.unregister(name, scope=manager.scope_key))
+    monkeypatch.setattr(manager, '_discover_and_load_inner', scan)
+    monkeypatch.setattr(manager, '_re_register_config_hooks_after_force', lambda: None)
+    manager.discover_and_load(force=True)
+
+    assert seen == ['keep']
+    assert os.environ.get(key) == 'keep'
