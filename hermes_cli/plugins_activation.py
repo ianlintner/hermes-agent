@@ -253,15 +253,22 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
         from hermes_cli.plugins import _join_background_discovery, get_plugin_manager
         _join_background_discovery()
         manager = get_plugin_manager()
-        # Other forced passes (a reload-plugins verb, the dashboard) do not take the go-live lock, so the
-        # reads share the discovery lock with the pass that produced them.
-        manager.discover_and_load(force=True)  # not under the lock: its secret refresh takes YAML_ENV_LOCK
-        with manager._discovery_lock:
+        swept: list[tuple] = []
+
+        def read() -> None:
             activation = find_activation(activation_summaries(manager), name)
             blocked = None if activation else find_activation(dependency_blocked_summaries(manager), name)
             failed = activation is None and _plugin_load_failed(manager, name)
-            portable = manager.get_portable_mcp_servers()
-            skills = plugin_skills(activation["key"]) if activation else []
+            swept.append((activation, blocked, failed, manager.get_portable_mcp_servers(),
+                          plugin_skills(activation["key"]) if activation else []))
+
+        # Other forced passes (a reload-plugins verb, the dashboard) do not take the go-live lock, so the
+        # reads run inside the pass. Its secret refresh takes YAML_ENV_LOCK, so the lock is not held here.
+        manager.discover_and_load(force=True, on_swept=read)
+        if not swept:  # this process skips discovery (safe mode)
+            with manager._discovery_lock:
+                read()
+        activation, blocked, failed, portable, skills = swept[0]
     except Exception:
         logger.debug("in-process plugin reload after change to %r failed", name, exc_info=True)
         return None, True

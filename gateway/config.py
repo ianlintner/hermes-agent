@@ -952,7 +952,8 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
     def load() -> GatewayConfig:
-        with yaml_env_transaction():
+        from hermes_cli.plugins import get_plugin_manager
+        with yaml_env_transaction(), get_plugin_manager().replayed_if_reloaded():
             return _load_gateway_config_layers(_home, gw_data, strict)
 
     # A platform that is not materialized yet aborts the transaction, loads unlocked and replays.

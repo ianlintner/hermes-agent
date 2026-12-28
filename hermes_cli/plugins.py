@@ -308,6 +308,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # Set once a sweep has finished: ``_discovered`` flips when one starts (re-entrancy guard).
         self._sweep_finished: bool = False
         self._sweeping = False  # a forced sweep keeps both flags above set while it runs
+        # Forced sweeps begun and ended, and who began the last: they tear the registry down and rebuild it.
+        self._forced_started = self._forced_done = self._forced_by = 0
         # Threads whose sweep still owes the secret refresh, which runs after they release the lock.
         self._unrefreshed: set[int] = set()
         self._refreshed = threading.Condition()
@@ -498,12 +500,14 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         with _plugin_home_scope(self.owner_home):
             return self.tree_signature != plugin_tree_signature()
 
-    def discover_and_load(self, force: bool = False) -> None:
+    def discover_and_load(self, force: bool = False, *, on_swept: Callable[[], None] | None = None) -> None:
         """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
         changes / new bundled backends become visible in long-lived sessions.
 
         Lock order is ``_discovery_lock`` then ``YAML_ENV_LOCK``: a thread holding the latter never
-        waits here once a sweep has ever finished, and reads the registry as it stands."""
+        waits here once a sweep has ever finished, and reads the registry as it stands.
+
+        *on_swept* reads a forced sweep's result before another sweep can replace it."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled() or plugin_discovery_suppressed():
@@ -522,17 +526,49 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         if not force and not self._discovery_lock._is_owned():  # ty: ignore[missing-attribute] -- RLock
             if defer_plugin_work(lambda: (_join_background_discovery(), self.discover_and_load()), discovery=self):
                 return
-        self._sweep(force)
+        self._sweep(force, on_swept)
         self._await_secret_refresh()
 
     @contextmanager
-    def _marked_sweeping(self) -> Iterator[bool]:
+    def _marked_sweeping(self, force: bool) -> Iterator[bool]:
         """Under ``_discovery_lock``: mark a sweep running; yields whether this thread already ran one."""
         nested, self._sweeping = self._sweeping, True
+        if force:
+            self._forced_by = threading.get_ident()
+            self._forced_started += 1
         try:
             yield nested
         finally:
             self._sweeping = nested
+            self._forced_done += force
+
+    @contextmanager
+    def replayed_if_reloaded(self) -> Iterator[None]:
+        """Around a config load holding ``YAML_ENV_LOCK``: a plugin a forced sweep has torn down and not yet
+        rebuilt would read as settings deleted from config.yaml. Abort, wait with the lock released, replay."""
+        done, started = self._forced_done, self._forced_started  # equal: none was running
+        try:
+            yield
+        except Exception:
+            self._replay_if_reloaded(done, started)
+            raise
+        self._replay_if_reloaded(done, started)
+
+    def _replay_if_reloaded(self, done: int, started: int) -> None:
+        if done == started == self._forced_started:
+            return
+        # A load made by the sweep itself cannot wait for it: it only must not retract anything.
+        if (in_plugin_load_worker() or self._discovery_lock._is_owned()  # ty: ignore[missing-attribute] -- RLock
+                or self._forced_by == threading.get_ident()):
+            from gateway.platforms._shared import cancel_yaml_env_refresh
+            cancel_yaml_env_refresh()
+            return
+        defer_plugin_work(self._wait_for_sweep)
+
+    def _wait_for_sweep(self) -> None:
+        with self._discovery_lock:
+            pass
+        self.discover_and_load()  # reruns a sweep that failed, and waits for its secret refresh
 
     def _await_secret_refresh(self) -> None:
         """Wait out another thread's post-sweep refresh. Not while holding either lock it may need."""
@@ -551,8 +587,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 self._unrefreshed.discard(threading.get_ident())
                 self._refreshed.notify_all()
 
-    def _sweep(self, force: bool) -> None:
-        with self._discovery_lock, _plugin_home_scope(self.owner_home), self._marked_sweeping() as nested:
+    def _sweep(self, force: bool, on_swept: Callable[[], None] | None = None) -> None:
+        with self._discovery_lock, _plugin_home_scope(self.owner_home), self._marked_sweeping(force) as nested:
             if self._discovered and not force:
                 return
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
@@ -601,6 +637,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             reloaded_keys = [k for k, old in loaded_before.items() if loaded_after.get(k) is not old]
             loaded_before_keys = frozenset(loaded_before)
             del loaded_before, loaded_after
+            if on_swept is not None:
+                on_swept()
         # The refresh takes YAML_ENV_LOCK, so it runs with _discovery_lock released.
         if not nested:
             self._run_owed_secret_refresh()

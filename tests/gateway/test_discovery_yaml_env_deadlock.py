@@ -9,6 +9,7 @@ Real locks throughout; a regression parks daemon threads, so every wait is bound
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -438,3 +439,108 @@ def test_a_discovery_that_cannot_finish_ends_the_config_load(manager):
 
     assert _join(_run(lambda: results.append(load_gateway_config()))) == [True]
     assert len(results) == 1
+
+
+def test_go_live_reports_its_own_sweep(manager, monkeypatch):
+    from hermes_cli import plugins_activation as activation
+    started, second_scanned = threading.Event(), threading.Event()
+    go_thread = threading.get_ident()
+    monkeypatch.setattr(activation, '_remount_dashboard_apis', lambda: {'remounted': [], 'failed': []})
+    monkeypatch.setattr(manager, 'unload', manager._plugins.clear)
+    monkeypatch.setattr(manager, '_re_register_config_hooks_after_force', lambda: None)
+
+    def scan():
+        if threading.get_ident() == go_thread:
+            manager._plugins['review-plugin'] = SimpleNamespace(
+                manifest=None, error='load error', deferred=False, load_failed=True)
+        else:
+            # The next scan no longer finds the plugin, so this pass has no load failure.
+            second_scanned.set()
+
+    def refresh():
+        if threading.get_ident() == go_thread:
+            started.set()
+            # On the baseline the competing scan must await the original activation read.
+            second_scanned.wait(3)
+
+    monkeypatch.setattr(manager, '_discover_and_load_inner', scan)
+    monkeypatch.setattr(manager, '_refresh_secret_sources_after_discovery', refresh)
+
+    def concurrent_reload():
+        if started.wait(5):
+            manager.discover_and_load(force=True)
+
+    reload_thread = threading.Thread(target=concurrent_reload, daemon=True)
+    reload_thread.start()
+    result = activation.go_live_outcome('review-plugin')
+    reload_thread.join(5)
+    assert not reload_thread.is_alive() and second_scanned.is_set()
+    assert result == (None, True), 'go-live reported the competing pass instead of its own load failure'
+
+
+def test_partial_forced_sweep_does_not_retract_configured_bridge(manager, monkeypatch):
+    from gateway import config_loader
+    from gateway.config import load_gateway_config
+    from gateway.platforms._shared import yaml_env_setter
+    from hermes_constants import get_hermes_home
+
+    name = 'deadlockchat'
+    key = 'DEADLOCKCHAT_ROOM'
+    (get_hermes_home() / 'config.yaml').write_text(
+        'platforms:\n  deadlockchat:\n    enabled: true\n    extra:\n      room: keep\n', encoding='utf-8')
+
+    def yaml_hook(_yaml, _effective):
+        yaml_env_setter()(key, 'keep')
+
+    def register():
+        platform_registry.register(PlatformEntry(
+            name=name, label='review', adapter_factory=lambda _c: None,
+            check_fn=lambda: True, source='plugin', apply_yaml_config_fn=yaml_hook),
+            scope=manager.scope_key)
+
+    manager.discover_and_load()
+    register()
+    load_gateway_config()
+    assert os.environ.get(key) == 'keep', 'ordinary-load control did not seed the bridge'
+
+    in_yaml, entry_removed, resume_reload = (threading.Event() for _ in range(3))
+    real_read = config_loader.read_yaml_layers
+
+    def read(*args, **kwargs):
+        in_yaml.set()
+        assert entry_removed.wait(5)
+        return real_read(*args, **kwargs)
+
+    def unload():
+        platform_registry.unregister(name, scope=manager.scope_key)
+        entry_removed.set()
+
+    def scan():
+        resume_reload.wait(5)
+        register()
+
+    def reload():
+        if in_yaml.wait(5):
+            manager.discover_and_load(force=True)
+
+    monkeypatch.setattr(config_loader, 'read_yaml_layers', read)
+    monkeypatch.setattr(manager, 'unload', unload)
+    monkeypatch.setattr(manager, '_discover_and_load_inner', scan)
+    monkeypatch.setattr(manager, '_re_register_config_hooks_after_force', lambda: None)
+    reloader = threading.Thread(target=reload, daemon=True)
+    reloader.start()
+    try:
+        config = load_gateway_config()
+        result = os.environ.get(key)
+    finally:
+        resume_reload.set()
+        reloader.join(5)
+    assert entry_removed.is_set() and not reloader.is_alive()
+    assert result == 'keep', 'a transiently absent plugin was published as a deleted YAML bridge'
+    assert any(p.value == name and c.enabled for p, c in config.platforms.items())
+
+    # A plugin a finished sweep really removed still has its bridged settings retracted.
+    monkeypatch.setattr(manager, '_discover_and_load_inner', lambda: None)
+    manager.discover_and_load(force=True)
+    load_gateway_config()
+    assert key not in os.environ
