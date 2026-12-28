@@ -520,7 +520,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # whole sweep, so return where the locked re-entry used to. Every other caller still waits.
             return
         if not force and not self._discovery_lock._is_owned():  # ty: ignore[missing-attribute] -- RLock
-            defer_plugin_work(lambda: (_join_background_discovery(), self.discover_and_load()), discovery=True)
+            if defer_plugin_work(lambda: (_join_background_discovery(), self.discover_and_load()), discovery=self):
+                return
         self._sweep(force)
         self._await_secret_refresh()
 
