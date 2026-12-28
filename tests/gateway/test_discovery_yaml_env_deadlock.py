@@ -427,3 +427,14 @@ def test_a_load_replayed_inside_the_unlocked_work_leaves_the_outer_replay_armed(
 
     replay_outside_plugin_work(load)
     assert len(passes) == 3
+
+
+def test_a_discovery_that_cannot_finish_ends_the_config_load(manager):
+    """``_discovered`` without a finished sweep and nobody sweeping: another run changes nothing."""
+    from gateway.config import load_gateway_config
+
+    manager._discovered = True
+    results: list = []
+
+    assert _join(_run(lambda: results.append(load_gateway_config()))) == [True]
+    assert len(results) == 1

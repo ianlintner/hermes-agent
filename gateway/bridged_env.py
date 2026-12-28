@@ -24,22 +24,27 @@ class PluginWorkPending(BaseException):
     """A replayable load holding ``YAML_ENV_LOCK`` needs plugin work. Not an ``Exception``: no fallback
     on the way out may treat it as a failed discovery and drop a configured platform."""
 
-    def __init__(self, work: Callable[[], object]) -> None:
+    def __init__(self, work: Callable[[], object], discovery: object) -> None:
         super().__init__("plugin work needed under YAML_ENV_LOCK")
-        self.work = work
+        self.work, self.discovery = work, discovery
 
 
 _REPLAY = threading.local()
 
 
-def defer_plugin_work(work: Callable[[], object], *, discovery: bool = False) -> None:
+def defer_plugin_work(work: Callable[[], object], *, discovery: object = None) -> bool:
     """Call before running or waiting for plugin work: inside ``replay_outside_plugin_work`` with
-    ``YAML_ENV_LOCK`` held, abort the load so *work* runs with it released. A *discovery* that already
-    failed for this load raises that failure instead of being tried again."""
-    if getattr(_REPLAY, "active", False) and YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
-        if discovery and _REPLAY.failure is not None:
+    ``YAML_ENV_LOCK`` held, abort the load so *work* runs with it released.
+
+    *discovery* (the manager) is deferred once per load, so the replay always ends. After that a failed
+    discovery raises its failure, and True means "ran and still unfinished: read the registry as it is"."""
+    if not (getattr(_REPLAY, "active", False) and YAML_ENV_LOCK._is_owned()):  # ty: ignore[missing-attribute] -- RLock
+        return False
+    if discovery is not None and discovery in _REPLAY.discovered:
+        if _REPLAY.failure is not None:
             raise _REPLAY.failure
-        raise PluginWorkPending(work)
+        return True
+    raise PluginWorkPending(work, discovery)
 
 
 def replay_outside_plugin_work(load: Callable[[], T]) -> T:
@@ -48,19 +53,21 @@ def replay_outside_plugin_work(load: Callable[[], T]) -> T:
     if YAML_ENV_LOCK._is_owned():  # ty: ignore[missing-attribute] -- RLock
         return load()
     # Restored on the way out: a plugin loading in ``pending.work`` may load the config itself.
-    outer = getattr(_REPLAY, "active", False), getattr(_REPLAY, "failure", None)
-    _REPLAY.active, _REPLAY.failure = True, None
+    outer = tuple(getattr(_REPLAY, name, None) for name in ("active", "failure", "discovered"))
+    _REPLAY.active, _REPLAY.failure, _REPLAY.discovered = True, None, set()
     try:
         while True:
             try:
                 return load()
             except PluginWorkPending as pending:
+                if pending.discovery is not None:
+                    _REPLAY.discovered.add(pending.discovery)
                 try:
                     pending.work()
                 except Exception as e:  # health: allow BLE001 -- the replayed load handles it as before
                     _REPLAY.failure = e
     finally:
-        _REPLAY.active, _REPLAY.failure = outer
+        _REPLAY.active, _REPLAY.failure, _REPLAY.discovered = outer
 
 
 def bridged_env_digest(value: Optional[str]) -> Optional[str]:
